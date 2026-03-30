@@ -1,0 +1,3298 @@
+--- a/gcc/c/c-parser.cc
++++ b/gcc/c/c-parser.cc
+@@ -68,6 +68,7 @@
+ #include "intl.h"
+ #include "c-family/name-hint.h"
+ #include "tree-iterator.h"
++#include "tree-inline.h"
+ #include "tree-pretty-print.h"
+ #include "memmodel.h"
+ #include "c-family/known-headers.h"
+@@ -77,6 +78,8 @@
+ #include "asan.h"
+ #include "c-family/c-ubsan.h"
+ #include "gcc-urlifier.h"
++#include "options.h"
++#include "opts.h"
+ 
+ /* We need to walk over decls with incomplete struct/union/enum types
+    after parsing the whole translation unit.
+@@ -254,6 +257,12 @@
+      appear.  */
+   BOOL_BITFIELD omp_attrs_forbidden_p : 1;
+ 
++  /* TRUE when inside a __try block (for __leave).  */
++  BOOL_BITFIELD in_seh_try : 1;
++
++  /* Label at end of current __try block (target of __leave).  */
++  tree seh_leave_label;
++
+   /* Location of the last consumed token.  */
+   location_t last_token_location;
+ 
+@@ -1793,6 +1802,7 @@
+ static tree c_parser_transaction (c_parser *, enum rid);
+ static struct c_expr c_parser_transaction_expression (c_parser *, enum rid);
+ static tree c_parser_transaction_cancel (c_parser *);
++static void c_parser_seh_try_statement (c_parser *);
+ static struct c_expr c_parser_expression (c_parser *);
+ static struct c_expr c_parser_expression_conv (c_parser *);
+ static vec<tree, va_gc> *c_parser_expr_list (c_parser *, bool, bool,
+@@ -3193,7 +3203,7 @@
+ 	{
+ 	  endloc = c_parser_parse_rtl_body (parser, specs->gimple_or_rtl_pass);
+ 
+-	  /* Normally, store_parm_decls sets next_is_function_body,
++	  /* Because store_parm_decls set next_is_function_body,
+ 	     anticipating a function body.  We need a push_scope/pop_scope
+ 	     pair to flush out this state, or subsequent function parsing
+ 	     will go wrong.  */
+@@ -8277,6 +8287,29 @@
+ 	case RID_ASM:
+ 	  stmt = c_parser_asm_statement (parser);
+ 	  break;
++	case RID_SEH_TRY:
++	  c_parser_seh_try_statement (parser);
++	  if (0)
++	    add_stmt (stmt);
++	  break;
++	case RID_SEH_LEAVE:
++	  {
++	    c_parser_consume_token (parser);
++	    if (parser->in_seh_try && parser->seh_leave_label)
++	      {
++		tree t = build1 (GOTO_EXPR, void_type_node,
++				 parser->seh_leave_label);
++		SET_EXPR_LOCATION (t, loc);
++		add_stmt (t);
++		stmt = t;
++	      }
++	    else
++	      {
++		error_at (loc, "%<__leave%> outside %<__try%> block");
++		stmt = NULL_TREE;
++	      }
++	    goto expect_semicolon;
++	  }
+ 	case RID_TRANSACTION_ATOMIC:
+ 	case RID_TRANSACTION_RELAXED:
+ 	  stmt = c_parser_transaction (parser,
+@@ -29634,6 +29667,826 @@
+    Note that the only valid attribute is: "outer".
+ */
+ 
++/* Parse a Windows SEH __try statement.
++
++   seh-try-statement:
++     __try compound-statement __except ( expression ) compound-statement
++     __try compound-statement __finally compound-statement
++
++   The __finally body is outlined into a separate function following the
++   Clang/MSVC model: the outlined function receives (BOOLEAN abnormal,
++   PVOID frame_pointer) and accesses parent locals via frame_pointer.  */
++/* Parse a Windows SEH __try statement.
++
++   seh-try-statement:
++     __try compound-statement __except ( expression ) compound-statement
++     __try compound-statement __finally compound-statement  */
++
++/* Native SEH functions need a more stable CFG shape than generic C code:
++   block reordering/partitioning can reshuffle handler entry stubs into a
++   shape that no longer matches the scope table we emit for
++   __C_specific_handler.  They also need a hard frame pointer in the parent:
++   handler bodies run on an exceptional entry edge where values that would
++   otherwise remain only in call-clobbered registers are not reliably
++   recoverable.  Reserving the frame pointer keeps SEH-visible locals and
++   parameters in a stable home location and also preserves the establisher-
++   frame remapping used by outlined helpers.  Record those constraints on
++   FN_DECL without perturbing the parser's current option state.  */
++
++static void
++apply_seh_function_optimization_flags (tree fn_decl,
++				       bool require_frame_pointer_p,
++				       bool mark_native_seh_p)
++{
++  struct cl_optimization saved_opts;
++  tree saved_target_node;
++  tree fn_target_node;
++  tree old_opts;
++  tree args = NULL_TREE;
++  bool ok;
++
++  gcc_assert (TREE_CODE (fn_decl) == FUNCTION_DECL);
++
++  cl_optimization_save (&saved_opts, &global_options, &global_options_set);
++  saved_target_node = build_target_option_node (&global_options,
++						&global_options_set);
++
++  old_opts = DECL_FUNCTION_SPECIFIC_OPTIMIZATION (fn_decl);
++  if (old_opts)
++    cl_optimization_restore (&global_options, &global_options_set,
++			     TREE_OPTIMIZATION (old_opts));
++
++  if (DECL_FUNCTION_SPECIFIC_TARGET (fn_decl))
++    cl_target_option_restore (&global_options, &global_options_set,
++			      TREE_TARGET_OPTION (
++				DECL_FUNCTION_SPECIFIC_TARGET (fn_decl)));
++  fn_target_node = build_target_option_node (&global_options,
++					     &global_options_set);
++
++  args = tree_cons (NULL_TREE,
++		    build_string (sizeof ("no-reorder-blocks"),
++				  "no-reorder-blocks"),
++		    args);
++  args = tree_cons (NULL_TREE,
++		    build_string (sizeof ("no-reorder-blocks-and-partition"),
++				  "no-reorder-blocks-and-partition"),
++		    args);
++  if (require_frame_pointer_p)
++    args = tree_cons (NULL_TREE,
++		      build_string (sizeof ("no-omit-frame-pointer"),
++				    "no-omit-frame-pointer"),
++		      args);
++  ok = parse_optimize_options (args, true);
++  gcc_checking_assert (ok);
++
++  /* Keep the 32-bit native-SEH experiment strictly per-function.  The
++     ordinary MinGW x86 path should continue using its default unwind model
++     unless this specific C function parsed __try and we are stamping the
++     parent or one of its outlined helpers.  */
++  if (mark_native_seh_p && TARGET_PECOFF && !TARGET_64BIT)
++    {
++      global_options.x_ix86_native_c_seh = 1;
++      global_options_set.x_ix86_native_c_seh = 1;
++      mark_function_native_seh (fn_decl);
++    }
++
++  DECL_FUNCTION_SPECIFIC_OPTIMIZATION (fn_decl)
++    = build_optimization_node (&global_options, &global_options_set);
++
++  tree target_node = build_target_option_node (&global_options,
++					       &global_options_set);
++  if (fn_target_node != target_node)
++    DECL_FUNCTION_SPECIFIC_TARGET (fn_decl) = target_node;
++
++  if (cgraph_node *cn = cgraph_node::get (fn_decl))
++    cn->semantic_interposition = flag_semantic_interposition;
++
++  cl_optimization_restore (&global_options, &global_options_set, &saved_opts);
++  cl_target_option_restore (&global_options, &global_options_set,
++			    TREE_TARGET_OPTION (saved_target_node));
++}
++
++static void
++enable_native_seh_for_c_try (void)
++{
++  if (!flag_exceptions || !flag_non_call_exceptions)
++    {
++      flag_exceptions = 1;
++      flag_non_call_exceptions = 1;
++      using_eh_for_cleanups ();
++    }
++
++  /* __try can enable EH lazily in plain C after the compiler startup path
++     has already skipped the global EH initialization.  That is harmless for
++     the Win64 native-SEH flow, but the 32-bit SJLJ path needs its global
++     SjLj_Function_Context description to exist before RTL expansion.  */
++  init_eh ();
++
++  /* allocate_struct_function snapshots non-call EH support when the
++     function context is created.  __try is parsed later, so retrofit the
++     current function too or the first native-SEH function in a TU will
++     treat trapping loads as non-throwing until the next function.  */
++  if (current_function_decl)
++    {
++      DECL_FUNCTION_SPECIFIC_OPTIMIZATION (current_function_decl)
++	= build_optimization_node (&global_options, &global_options_set);
++
++      if (cgraph_node *cn = cgraph_node::get (current_function_decl))
++	cn->semantic_interposition = flag_semantic_interposition;
++    }
++
++  if (cfun)
++    {
++      cfun->can_throw_non_call_exceptions = 1;
++      cfun->can_delete_dead_exceptions = flag_delete_dead_exceptions;
++    }
++}
++
++/* Outlined native SEH funclets reference their parent function in .xdata,
++   so the parent must remain a real out-of-line body.  Prevent the inliner
++   from folding away C functions that contain __try.  */
++
++static void
++prevent_ipa_of_seh_function (tree fn_decl)
++{
++  gcc_assert (TREE_CODE (fn_decl) == FUNCTION_DECL);
++
++  DECL_UNINLINABLE (fn_decl) = 1;
++  if (!lookup_attribute ("noinline", DECL_ATTRIBUTES (fn_decl)))
++    DECL_ATTRIBUTES (fn_decl)
++      = tree_cons (get_identifier ("noinline"), NULL_TREE,
++		   DECL_ATTRIBUTES (fn_decl));
++  if (!lookup_attribute ("noclone", DECL_ATTRIBUTES (fn_decl)))
++    DECL_ATTRIBUTES (fn_decl)
++      = tree_cons (get_identifier ("noclone"), NULL_TREE,
++		   DECL_ATTRIBUTES (fn_decl));
++  if (!lookup_attribute ("noipa", DECL_ATTRIBUTES (fn_decl)))
++    DECL_ATTRIBUTES (fn_decl)
++      = tree_cons (get_identifier ("noipa"), NULL_TREE,
++		   DECL_ATTRIBUTES (fn_decl));
++}
++
++enum seh_exception_state_use
++{
++  SEH_EXCEPTION_STATE_NONE = 0,
++  SEH_EXCEPTION_STATE_CODE = 1 << 0,
++  SEH_EXCEPTION_STATE_INFO = 1 << 1
++};
++
++static unsigned int
++seh_exception_state_accessor_use (tree callee)
++{
++  const char *name;
++
++  if (!callee || TREE_CODE (callee) != FUNCTION_DECL || !DECL_NAME (callee))
++    return SEH_EXCEPTION_STATE_NONE;
++
++  name = IDENTIFIER_POINTER (DECL_NAME (callee));
++  if (!strcmp (name, "__gcc_seh_get_exception_code")
++      || !strcmp (name, "_exception_code"))
++    return SEH_EXCEPTION_STATE_CODE;
++
++  if (!strcmp (name, "__gcc_seh_get_exception_info")
++      || !strcmp (name, "_exception_info"))
++    return SEH_EXCEPTION_STATE_INFO;
++
++  return SEH_EXCEPTION_STATE_NONE;
++}
++
++static bool
++seh_abnormal_termination_accessor_p (tree callee)
++{
++  const char *name;
++
++  if (!callee || TREE_CODE (callee) != FUNCTION_DECL || !DECL_NAME (callee))
++    return false;
++
++  name = IDENTIFIER_POINTER (DECL_NAME (callee));
++  return (!strcmp (name, "__gcc_seh_get_abnormal_termination")
++	  || !strcmp (name, "_abnormal_termination"));
++}
++
++struct seh_handler_scan_data
++{
++  unsigned int uses;
++};
++
++static tree
++seh_handler_scan_for_exception_state (tree *tp, int *walk_subtrees,
++				      void *data)
++{
++  struct seh_handler_scan_data *scan
++    = (struct seh_handler_scan_data *) data;
++  tree t = *tp;
++
++  if (!t || scan->uses == (SEH_EXCEPTION_STATE_CODE | SEH_EXCEPTION_STATE_INFO))
++    return NULL_TREE;
++
++  if (TREE_CODE (t) == CALL_EXPR)
++    {
++      tree callee = CALL_EXPR_FN (t);
++      STRIP_NOPS (callee);
++      if (TREE_CODE (callee) == ADDR_EXPR)
++	callee = TREE_OPERAND (callee, 0);
++
++      unsigned int use = seh_exception_state_accessor_use (callee);
++      if (use != SEH_EXCEPTION_STATE_NONE)
++	{
++	  scan->uses |= use;
++	  *walk_subtrees = 0;
++	}
++    }
++
++  return NULL_TREE;
++}
++
++static unsigned int
++seh_handler_exception_state_uses (tree handler)
++{
++  struct seh_handler_scan_data scan = { SEH_EXCEPTION_STATE_NONE };
++  walk_tree_without_duplicates (&handler, seh_handler_scan_for_exception_state,
++				&scan);
++  return scan.uses;
++}
++
++struct seh_finally_scan_data
++{
++  bool needs_abnormal_state;
++};
++
++static tree
++seh_finally_scan_for_abnormal_state (tree *tp, int *walk_subtrees,
++				     void *data)
++{
++  struct seh_finally_scan_data *scan
++    = (struct seh_finally_scan_data *) data;
++  tree t = *tp;
++
++  if (!t || scan->needs_abnormal_state)
++    return NULL_TREE;
++
++  if (TREE_CODE (t) == CALL_EXPR)
++    {
++      tree callee = CALL_EXPR_FN (t);
++      STRIP_NOPS (callee);
++      if (TREE_CODE (callee) == ADDR_EXPR)
++	callee = TREE_OPERAND (callee, 0);
++
++      if (seh_abnormal_termination_accessor_p (callee))
++	{
++	  scan->needs_abnormal_state = true;
++	  *walk_subtrees = 0;
++	}
++    }
++
++  return NULL_TREE;
++}
++
++static bool
++seh_finally_needs_abnormal_state_p (tree finally_body)
++{
++  struct seh_finally_scan_data scan = { false };
++  walk_tree_without_duplicates (&finally_body,
++				seh_finally_scan_for_abnormal_state, &scan);
++  return scan.needs_abnormal_state;
++}
++
++/* Redirect __leave GOTOs inside a __try/__finally body so that
++   __leave resets __seh_abnormal to 0 (non-abnormal termination)
++   before the TRY_FINALLY cleanup fires.  Per MSVC semantics,
++   __leave is a normal exit and AbnormalTermination() must return FALSE.  */
++
++struct seh_leave_redirect_data {
++  tree old_label;
++  tree new_label;
++};
++
++static tree
++seh_redirect_leave_for_abnormal (tree *tp, int *walk_subtrees, void *data)
++{
++  struct seh_leave_redirect_data *d
++    = (struct seh_leave_redirect_data *) data;
++  if (TREE_CODE (*tp) == GOTO_EXPR
++      && GOTO_DESTINATION (*tp) == d->old_label)
++    GOTO_DESTINATION (*tp) = d->new_label;
++  return NULL_TREE;
++}
++
++/* Parser-side native SEH __finally outlining still builds the helper before
++   tree-eh lowers the surrounding TRY_FINALLY.  Reuse an existing helper when
++   the normalized body text matches another __finally in the same parent
++   function so we don't emit duplicate __fin_* bodies for identical cleanups.  */
++
++static tree
++lookup_shared_seh_finally_helper (tree parent_fn, const char *body_key)
++{
++  for (tree attrs = DECL_ATTRIBUTES (parent_fn); attrs; attrs = TREE_CHAIN (attrs))
++    {
++      tree pair, key, helper;
++
++      if (!is_attribute_p ("seh_finally_helper", TREE_PURPOSE (attrs)))
++	continue;
++
++      pair = TREE_VALUE (attrs);
++      if (!pair)
++	continue;
++
++      key = TREE_PURPOSE (pair);
++      helper = TREE_VALUE (pair);
++      if (!key || TREE_CODE (key) != STRING_CST || !helper)
++	continue;
++
++      if (!strcmp (TREE_STRING_POINTER (key), body_key))
++	return helper;
++    }
++
++  return NULL_TREE;
++}
++
++static void
++remember_shared_seh_filter_helper (tree parent_fn, const char *body_key,
++				   tree helper)
++{
++  tree key = build_string (strlen (body_key) + 1, body_key);
++  tree pair = build_tree_list (key, helper);
++
++  DECL_ATTRIBUTES (parent_fn)
++    = tree_cons (get_identifier ("seh_filter_helper"), pair,
++		 DECL_ATTRIBUTES (parent_fn));
++}
++
++static tree
++lookup_shared_seh_filter_helper (tree parent_fn, const char *body_key)
++{
++  for (tree attrs = DECL_ATTRIBUTES (parent_fn); attrs; attrs = TREE_CHAIN (attrs))
++    {
++      tree pair, key, helper;
++
++      if (!is_attribute_p ("seh_filter_helper", TREE_PURPOSE (attrs)))
++	continue;
++
++      pair = TREE_VALUE (attrs);
++      if (!pair)
++	continue;
++
++      key = TREE_PURPOSE (pair);
++      helper = TREE_VALUE (pair);
++      if (!key || TREE_CODE (key) != STRING_CST || !helper)
++	continue;
++
++      if (!strcmp (TREE_STRING_POINTER (key), body_key))
++	return helper;
++    }
++
++  return NULL_TREE;
++}
++
++static void
++remember_shared_seh_finally_helper (tree parent_fn, const char *body_key,
++				    tree helper)
++{
++  tree key = build_string (strlen (body_key) + 1, body_key);
++  tree pair = build_tree_list (key, helper);
++
++  DECL_ATTRIBUTES (parent_fn)
++    = tree_cons (get_identifier ("seh_finally_helper"), pair,
++		 DECL_ATTRIBUTES (parent_fn));
++}
++
++struct seh_funclet_copy_data
++{
++  copy_body_data cb;
++  auto_vec<tree, 8> local_decls;
++};
++
++static bool
++seh_funclet_decl_is_local_p (seh_funclet_copy_data *id, tree decl)
++{
++  unsigned i;
++  tree local_decl;
++
++  FOR_EACH_VEC_ELT (id->local_decls, i, local_decl)
++    if (local_decl == decl)
++      return true;
++
++  return false;
++}
++
++static tree
++seh_collect_local_bind_decls (tree *tp, int *walk_subtrees, void *data)
++{
++  seh_funclet_copy_data *id = (seh_funclet_copy_data *) data;
++  tree t = *tp;
++
++  if (!t || TREE_CODE (t) != BIND_EXPR)
++    return NULL_TREE;
++
++  for (tree decl = BIND_EXPR_VARS (t); decl; decl = DECL_CHAIN (decl))
++    id->local_decls.safe_push (decl);
++
++  *walk_subtrees = 1;
++  return NULL_TREE;
++}
++
++static tree
++seh_copy_finally_decl (tree decl, copy_body_data *cb)
++{
++  seh_funclet_copy_data *id = (seh_funclet_copy_data *) cb;
++
++  if (TREE_CODE (decl) == LABEL_DECL
++      || seh_funclet_decl_is_local_p (id, decl))
++    return copy_decl_no_change (decl, cb);
++
++  return decl;
++}
++
++static void
++c_parser_seh_try_statement (c_parser *parser)
++{
++  location_t loc = c_parser_peek_token (parser)->location;
++  tree body, handler, block;
++  bool saved_in_seh_try = parser->in_seh_try;
++  tree saved_leave_label = parser->seh_leave_label;
++
++  gcc_assert (c_parser_peek_token (parser)->keyword == RID_SEH_TRY);
++  c_parser_consume_token (parser);
++
++  /* Native Win64 __try needs EH lowering for the current TU, but forcing
++     that globally at target start breaks C++ -fno-exceptions consumers.
++     Enable it lazily only when the C parser actually sees SEH syntax.  */
++  enable_native_seh_for_c_try ();
++  prevent_ipa_of_seh_function (current_function_decl);
++  apply_seh_function_optimization_flags (current_function_decl, true, true);
++
++  tree leave_label = create_artificial_label (loc);
++  parser->in_seh_try = true;
++  parser->seh_leave_label = leave_label;
++
++  /* Parse __try body into its own block.  */
++  block = c_begin_compound_stmt (true);
++  add_stmt (c_parser_compound_statement (parser));
++  body = c_end_compound_stmt (loc, block, true);
++
++  parser->in_seh_try = saved_in_seh_try;
++  parser->seh_leave_label = saved_leave_label;
++
++  if (c_parser_next_token_is_keyword (parser, RID_SEH_EXCEPT))
++    {
++      static int seh_filter_id = 0;
++      struct c_expr filter;
++      tree catch_types;
++      c_parser_consume_token (parser);
++
++      matching_parens parens;
++      if (!parens.require_open (parser))
++	return;
++      filter = c_parser_expression (parser);
++      if (!parens.require_close (parser))
++	return;
++
++      block = c_begin_compound_stmt (true);
++      add_stmt (c_parser_compound_statement (parser));
++      handler = c_end_compound_stmt (loc, block, true);
++
++      unsigned int handler_state_uses
++	= seh_handler_exception_state_uses (handler);
++	      if (filter.value && TREE_CODE (filter.value) == INTEGER_CST
++		  && integer_onep (filter.value))
++		{
++		  if (TARGET_PECOFF && !TARGET_64BIT)
++		    catch_types = NULL_TREE;
++		  else if ((handler_state_uses & SEH_EXCEPTION_STATE_INFO) == 0)
++		    {
++		      tree handler_seed
++			= (handler_state_uses & SEH_EXCEPTION_STATE_CODE)
++		  ? integer_one_node : NULL_TREE;
++	      catch_types = build_tree_list (NULL_TREE, handler_seed);
++	    }
++	  else
++	    catch_types = NULL_TREE;
++	}
++      else
++	catch_types = NULL_TREE;
++
++      if (catch_types)
++	{
++	  /* Use a single-element TREE_LIST marker for native SEH catch-all
++	     handlers.  TREE_PURPOSE remains the outlined filter helper when
++	     one exists; TREE_VALUE is integer_one_node when the handler needs
++	     raw catch-all entry state seeded for GetExceptionCode().  */
++	}
++      else
++	{
++	char filter_name[256];
++	tree parent_name = DECL_NAME (current_function_decl);
++	tree parent_fn = current_function_decl;
++	tree shared_fn_decl = NULL_TREE;
++	char *filter_key;
++
++		apply_seh_function_optimization_flags (parent_fn, true, true);
++	filter_key = print_generic_expr_to_str (filter.value);
++	shared_fn_decl = lookup_shared_seh_filter_helper (parent_fn,
++							  filter_key);
++
++	if (!shared_fn_decl)
++	  snprintf (filter_name, sizeof (filter_name), "__filt_%s.%d",
++		    parent_name ? IDENTIFIER_POINTER (parent_name) : "anon",
++		    seh_filter_id++);
++
++	/* Nested filter helper with Clang-compatible parameters:
++	   LONG __filt_NAME(EXCEPTION_POINTERS *ep, void *frame_ptr).  */
++	tree fn_decl = shared_fn_decl;
++	if (!fn_decl)
++	  {
++	    tree fn_type = build_function_type_list (long_integer_type_node,
++						     ptr_type_node,
++						     ptr_type_node,
++						     NULL_TREE);
++	    tree fn_id = get_identifier (filter_name);
++	    fn_decl = build_decl (loc, FUNCTION_DECL, fn_id, fn_type);
++
++	    TREE_STATIC (fn_decl) = 1;
++	    TREE_USED (fn_decl) = 1;
++	    DECL_ARTIFICIAL (fn_decl) = 1;
++	    TREE_PUBLIC (fn_decl) = 0;
++	    DECL_ATTRIBUTES (fn_decl) = NULL_TREE;
++	    prevent_ipa_of_seh_function (fn_decl);
++	    DECL_EXTERNAL (fn_decl) = 0;
++	    DECL_CONTEXT (fn_decl) = parent_fn;
++	    DECL_FUNCTION_SPECIFIC_OPTIMIZATION (fn_decl)
++	      = DECL_FUNCTION_SPECIFIC_OPTIMIZATION (parent_fn);
++	    DECL_FUNCTION_SPECIFIC_TARGET (fn_decl)
++	      = DECL_FUNCTION_SPECIFIC_TARGET (parent_fn);
++
++	    tree parm_ep = build_decl (loc, PARM_DECL,
++				       get_identifier ("__exception_pointers"),
++				       ptr_type_node);
++	    DECL_CONTEXT (parm_ep) = fn_decl;
++	    DECL_ARG_TYPE (parm_ep) = ptr_type_node;
++
++	    tree parm_frame = build_decl (loc, PARM_DECL,
++					  get_identifier ("__frame_ptr"),
++					  ptr_type_node);
++	    DECL_CONTEXT (parm_frame) = fn_decl;
++	    DECL_ARG_TYPE (parm_frame) = ptr_type_node;
++	    DECL_CHAIN (parm_ep) = parm_frame;
++	    DECL_ARGUMENTS (fn_decl) = parm_ep;
++
++	    tree result_decl = build_decl (loc, RESULT_DECL, NULL_TREE,
++					   long_integer_type_node);
++	    DECL_ARTIFICIAL (result_decl) = 1;
++	    DECL_IGNORED_P (result_decl) = 1;
++	    DECL_CONTEXT (result_decl) = fn_decl;
++	    DECL_RESULT (fn_decl) = result_decl;
++	    DECL_INITIAL (fn_decl) = make_node (BLOCK);
++	    BLOCK_SUPERCONTEXT (DECL_INITIAL (fn_decl)) = fn_decl;
++
++	    pushdecl (fn_decl);
++
++	    c_push_function_context ();
++	    current_function_decl = fn_decl;
++	    allocate_struct_function (fn_decl, false);
++	    cfun->function_end_locus = UNKNOWN_LOCATION;
++	    DECL_STATIC_CHAIN (fn_decl) = 1;
++
++	    push_scope ();
++	    declare_parm_level ();
++	    pop_scope ();
++
++	    DECL_SAVED_TREE (fn_decl) = push_stmt_list ();
++
++	    /* Make GetExceptionCode()/GetExceptionInformation() visible to the
++	       outlined filter body before it evaluates the original
++	       expression.  */
++	    {
++	      tree enter_id = get_identifier ("__gcc_seh_enter_filter");
++	      tree enter_type = build_function_type_list (void_type_node,
++							  ptr_type_node,
++							  NULL_TREE);
++	      tree enter_decl = build_decl (loc, FUNCTION_DECL, enter_id,
++					    enter_type);
++	      TREE_PUBLIC (enter_decl) = 1;
++	      DECL_EXTERNAL (enter_decl) = 1;
++	      tree enter_call = build_call_expr (enter_decl, 1, parm_ep);
++	      add_stmt (enter_call);
++	    }
++
++	    c_finish_return (filter.get_location (), filter.value,
++			     filter.original_type, false);
++
++	    finish_function (loc);
++	    c_pop_function_context ();
++
++	    add_stmt (build_stmt (loc, DECL_EXPR, fn_decl));
++	    cgraph_node::get_create (fn_decl)->mark_force_output ();
++	    remember_shared_seh_filter_helper (parent_fn, filter_key, fn_decl);
++	  }
++	catch_types = build_tree_list (fn_decl, NULL_TREE);
++      }
++
++      {
++	tree eh_filter = build2 (EH_FILTER_EXPR, void_type_node,
++				 catch_types, NULL_TREE);
++	append_to_statement_list (handler, &EH_FILTER_FAILURE (eh_filter));
++	add_stmt (build2 (TRY_CATCH_EXPR, void_type_node, body, eh_filter));
++      }
++    }
++  else if (c_parser_next_token_is_keyword (parser, RID_SEH_FINALLY))
++    {
++      static int seh_funclet_id = 0;
++      int funclet_index = seh_funclet_id++;
++      char funclet_name[256];
++      tree parent_name = DECL_NAME (current_function_decl);
++      tree parent_fn = current_function_decl;
++      struct function *parent_cfun = cfun;
++      tree finally_body_block;
++      tree finally_body;
++      char *finally_body_key;
++      tree shared_fn_decl;
++      bool helper_needs_abnormal_state;
++      c_parser_consume_token (parser);
++
++      finally_body_block = c_begin_compound_stmt (true);
++      add_stmt (c_parser_compound_statement (parser));
++      finally_body = c_end_compound_stmt (loc, finally_body_block, true);
++      helper_needs_abnormal_state
++	= seh_finally_needs_abnormal_state_p (finally_body);
++      finally_body_key = print_generic_expr_to_str (finally_body);
++      shared_fn_decl = lookup_shared_seh_finally_helper (parent_fn,
++							finally_body_key);
++
++      snprintf (funclet_name, sizeof (funclet_name), "__fin_%s.%d",
++		parent_name ? IDENTIFIER_POINTER (parent_name) : "anon",
++		funclet_index);
++      /* Nested funclet with Clang-compatible params:
++	 void __fin_NAME(unsigned abnormal, void *frame_ptr)  */
++      tree fn_decl = shared_fn_decl;
++      if (!fn_decl)
++	{
++	  tree fn_type = build_function_type_list (void_type_node,
++						   unsigned_type_node,
++						   ptr_type_node,
++						   NULL_TREE);
++	  tree fn_id = get_identifier (funclet_name);
++	  fn_decl = build_decl (loc, FUNCTION_DECL, fn_id, fn_type);
++
++	  TREE_STATIC (fn_decl) = 1;
++	  TREE_USED (fn_decl) = 1;
++	  DECL_ARTIFICIAL (fn_decl) = 1;
++	  TREE_PUBLIC (fn_decl) = 0;
++	  DECL_ATTRIBUTES (fn_decl) = NULL_TREE;
++	  prevent_ipa_of_seh_function (fn_decl);
++	  DECL_EXTERNAL (fn_decl) = 0;
++	  DECL_CONTEXT (fn_decl) = parent_fn;
++	  DECL_FUNCTION_SPECIFIC_OPTIMIZATION (fn_decl)
++	    = DECL_FUNCTION_SPECIFIC_OPTIMIZATION (parent_fn);
++	  DECL_FUNCTION_SPECIFIC_TARGET (fn_decl)
++	    = DECL_FUNCTION_SPECIFIC_TARGET (parent_fn);
++
++	  tree parm_abnormal = build_decl (loc, PARM_DECL,
++					   get_identifier ("__abnormal"),
++					   unsigned_type_node);
++	  DECL_CONTEXT (parm_abnormal) = fn_decl;
++	  DECL_ARG_TYPE (parm_abnormal) = unsigned_type_node;
++
++	  tree parm_frame = build_decl (loc, PARM_DECL,
++					get_identifier ("__frame_ptr"),
++					ptr_type_node);
++	  DECL_CONTEXT (parm_frame) = fn_decl;
++	  DECL_ARG_TYPE (parm_frame) = ptr_type_node;
++	  DECL_CHAIN (parm_abnormal) = parm_frame;
++	  DECL_ARGUMENTS (fn_decl) = parm_abnormal;
++
++	  tree result_decl = build_decl (loc, RESULT_DECL, NULL_TREE,
++					 void_type_node);
++	  DECL_ARTIFICIAL (result_decl) = 1;
++	  DECL_IGNORED_P (result_decl) = 1;
++	  DECL_CONTEXT (result_decl) = fn_decl;
++	  DECL_RESULT (fn_decl) = result_decl;
++	  DECL_INITIAL (fn_decl) = make_node (BLOCK);
++	  BLOCK_SUPERCONTEXT (DECL_INITIAL (fn_decl)) = fn_decl;
++
++	  pushdecl (fn_decl);
++
++	  c_push_function_context ();
++	  current_function_decl = fn_decl;
++	  allocate_struct_function (fn_decl, false);
++	  cfun->function_end_locus = UNKNOWN_LOCATION;
++	  DECL_STATIC_CHAIN (fn_decl) = 1;
++
++	  push_scope ();
++	  declare_parm_level ();
++	  pop_scope ();
++
++	  DECL_SAVED_TREE (fn_decl) = push_stmt_list ();
++
++	  /* Only seed AbnormalTermination() state for finally helpers that
++	     actually query it; most cleanups never read that value.  */
++	  if (helper_needs_abnormal_state)
++	    {
++	      tree set_abn_id
++		= get_identifier ("__gcc_seh_set_abnormal_termination");
++	      tree set_abn_type = build_function_type_list (void_type_node,
++							    unsigned_char_type_node,
++							    NULL_TREE);
++	      tree set_abn_decl = build_decl (loc, FUNCTION_DECL, set_abn_id,
++					      set_abn_type);
++	      TREE_PUBLIC (set_abn_decl) = 1;
++	      DECL_EXTERNAL (set_abn_decl) = 1;
++	      tree abn_arg = fold_convert (unsigned_char_type_node, parm_abnormal);
++	      tree set_call = build_call_expr (set_abn_decl, 1, abn_arg);
++	      add_stmt (set_call);
++	    }
++
++	  tree helper_body = finally_body;
++	  seh_funclet_copy_data copy_id;
++	  hash_map<tree, tree> decl_map;
++	  memset (&copy_id.cb, 0, sizeof (copy_id.cb));
++	  copy_id.cb.src_fn = parent_fn;
++	  copy_id.cb.dst_fn = fn_decl;
++	  copy_id.cb.src_cfun = parent_cfun;
++	  copy_id.cb.decl_map = &decl_map;
++	  copy_id.cb.copy_decl = seh_copy_finally_decl;
++	  copy_id.cb.transform_call_graph_edges = CB_CGE_DUPLICATE;
++	  copy_id.cb.transform_new_cfg = true;
++	  copy_id.cb.transform_return_to_modify = false;
++	  copy_id.cb.eh_lp_nr = 0;
++	  walk_tree (&helper_body, seh_collect_local_bind_decls, &copy_id, NULL);
++	  walk_tree (&helper_body, copy_tree_body_r, &copy_id.cb, NULL);
++	  add_stmt (helper_body);
++
++	  finish_function (loc);
++	  c_pop_function_context ();
++
++	  add_stmt (build_stmt (loc, DECL_EXPR, fn_decl));
++	  remember_shared_seh_finally_helper (parent_fn, finally_body_key,
++					      fn_decl);
++	  cgraph_node::get_create (fn_decl)->mark_force_output ();
++	}
++
++      tree body_with_reset = body;
++      tree abn_arg = build_int_cst (unsigned_type_node, 0);
++
++      if (helper_needs_abnormal_state)
++	{
++	  /* MSVC-style abnormal termination tracking:
++	     __seh_abnormal starts at 1 (assume abnormal).
++	     Both normal fall-through and __leave reset it to 0.
++	     Only exceptions leave it at 1.
++	     The funclet call passes this variable.  */
++	  char abn_name[64];
++	  snprintf (abn_name, sizeof (abn_name), "__seh_abnormal_%d",
++		    funclet_index);
++	  tree abn_var = build_decl (loc, VAR_DECL,
++				     get_identifier (abn_name),
++				     unsigned_type_node);
++	  TREE_USED (abn_var) = 1;
++	  DECL_ARTIFICIAL (abn_var) = 1;
++	  DECL_CONTEXT (abn_var) = current_function_decl;
++	  pushdecl (abn_var);
++	  add_stmt (build2 (MODIFY_EXPR, unsigned_type_node, abn_var,
++			    build_int_cst (unsigned_type_node, 1)));
++
++	  /* __leave is a normal (non-abnormal) exit per MSVC semantics.
++	     Redirect __leave GOTOs to a label inside the try body so
++	     __seh_abnormal is reset to 0 before the TRY_FINALLY cleanup.  */
++	  tree leave_reset_label = create_artificial_label (loc);
++	  struct seh_leave_redirect_data rdata;
++	  rdata.old_label = leave_label;
++	  rdata.new_label = leave_reset_label;
++	  walk_tree (&body, seh_redirect_leave_for_abnormal, &rdata, NULL);
++
++	  tree reset_abn = build2 (MODIFY_EXPR, unsigned_type_node, abn_var,
++				   build_int_cst (unsigned_type_node, 0));
++	  tree label_stmt = build1 (LABEL_EXPR, void_type_node,
++				    leave_reset_label);
++	  tree label_and_reset = build2 (COMPOUND_EXPR, void_type_node,
++					 label_stmt, reset_abn);
++	  body_with_reset = build2 (COMPOUND_EXPR, void_type_node,
++				    body, label_and_reset);
++	  abn_arg = abn_var;
++	}
++
++      tree frame_fn = builtin_decl_explicit (BUILT_IN_FRAME_ADDRESS);
++      tree frame_addr = build_call_expr (frame_fn, 1, integer_zero_node);
++      tree call = build_call_expr (fn_decl, 2, abn_arg, frame_addr);
++      block = c_begin_compound_stmt (true);
++      add_stmt (call);
++      handler = c_end_compound_stmt (loc, block, true);
++
++      add_stmt (build2 (TRY_FINALLY_EXPR, void_type_node,
++			body_with_reset, handler));
++
++      free (finally_body_key);
++    }
++  else
++    c_parser_error (parser, "expected %<__except%> or %<__finally%>");
++
++  /* Place __leave target AFTER the entire __try/__except or
++     __try/__finally construct so __leave jumps past everything.  */
++  add_stmt (build1 (LABEL_EXPR, void_type_node, leave_label));
++}
++
+ static tree
+ c_parser_transaction (c_parser *parser, enum rid keyword)
+ {
+--- a/gcc/c-family/c-common.cc
++++ b/gcc/c-family/c-common.cc
+@@ -175,6 +175,7 @@
+ */
+ 
+ tree c_global_trees[CTI_MAX];
++
+ 
+ /* Switches common to the C front ends.  */
+ 
+@@ -637,6 +638,11 @@
+   { "nullable",		RID_NULLABLE,		D_OBJC },
+   { "nonnull",		RID_NONNULL,		D_OBJC },
+   { "null_resettable",	RID_NULL_RESETTABLE,	D_OBJC },
++  /* Windows SEH keywords: always enabled in C (double-underscore prefix).  */
++  { "__try",		RID_SEH_TRY,		D_CONLY },
++  { "__except",		RID_SEH_EXCEPT,		D_CONLY },
++  { "__finally",	RID_SEH_FINALLY,	D_CONLY },
++  { "__leave",		RID_SEH_LEAVE,		D_CONLY },
+ };
+ 
+ const unsigned int num_c_common_reswords = ARRAY_SIZE (c_common_reswords);
+--- a/gcc/c-family/c-common.h
++++ b/gcc/c-family/c-common.h
+@@ -248,6 +248,12 @@
+   RID_FIRST_INT_N = RID_INT_N_0,
+   RID_LAST_INT_N = RID_INT_N_3,
+ 
++  /* Windows Structured Exception Handling keywords.  */
++  RID_SEH_TRY,
++  RID_SEH_EXCEPT,
++  RID_SEH_FINALLY,
++  RID_SEH_LEAVE,
++
+   RID_MAX,
+ 
+   RID_FIRST_MODIFIER = RID_STATIC,
+--- a/gcc/common/config/i386/i386-common.cc
++++ b/gcc/common/config/i386/i386-common.cc
+@@ -2111,14 +2111,20 @@
+ static enum unwind_info_type
+ i386_except_unwind_info (struct gcc_options *opts)
+ {
++  bool target_64bit = TARGET_64BIT_P (opts->x_ix86_isa_flags);
++
+   /* Honor the --enable-sjlj-exceptions configure switch.  */
+ #ifdef CONFIG_SJLJ_EXCEPTIONS
+   if (CONFIG_SJLJ_EXCEPTIONS)
+     return UI_SJLJ;
+ #endif
+ 
+-  /* On windows 64, prefer SEH exceptions over anything else.  */
+-  if (TARGET_64BIT && DEFAULT_ABI == MS_ABI && opts->x_flag_unwind_tables)
++  /* Keep the existing Win64 SEH behavior unchanged.  On PE/COFF i386, only
++     select the native-SEH unwind model for functions that the C parser
++     explicitly stamped as native __try users.  Leave ordinary 32-bit MinGW
++     code on its default unwind path.  */
++  if (TARGET_PECOFF && opts->x_flag_unwind_tables
++      && (target_64bit || opts->x_ix86_native_c_seh))
+     return UI_SEH;
+ 
+   if (DWARF2_UNWIND_INFO)
+--- a/gcc/config/i386/cygming.h
++++ b/gcc/config/i386/cygming.h
+@@ -25,7 +25,12 @@
+ #undef PREFERRED_DEBUGGING_TYPE
+ #define PREFERRED_DEBUGGING_TYPE DWARF2_DEBUG
+ 
++extern bool current_function_has_native_seh (void);
++
+ #undef TARGET_SEH
++#define TARGET_X86_NATIVE_C_SEH \
++  (TARGET_PECOFF && !TARGET_64BIT && current_function_has_native_seh () \
++   && flag_unwind_tables)
+ #define TARGET_SEH  (TARGET_64BIT_MS_ABI && flag_unwind_tables)
+ 
+ /* Win64 with SEH cannot represent DRAP stack frames.  Disable its use.
+--- a/gcc/config/i386/i386.cc
++++ b/gcc/config/i386/i386.cc
+@@ -5968,10 +5968,17 @@
+ static HOST_WIDE_INT
+ ix86_get_frame_size (void)
+ {
++  HOST_WIDE_INT size;
++
+   if (cfun->machine->stack_frame_required)
+-    return get_frame_size ();
++    size = get_frame_size ();
+   else
+-    return 0;
++    size = 0;
++
++  if (TARGET_X86_NATIVE_C_SEH)
++    size += 4 * UNITS_PER_WORD;
++
++  return size;
+ }
+ 
+ /* Value should be nonzero if functions must have frame pointers.
+@@ -5981,6 +5988,9 @@
+ static bool
+ ix86_frame_pointer_required (void)
+ {
++  if (TARGET_X86_NATIVE_C_SEH)
++    return true;
++
+   /* If we accessed previous frames, then the generated code expects
+      to be able to access the saved ebp value in our frame.  */
+   if (cfun->machine->accesses_prev_frame)
+@@ -6887,6 +6897,92 @@
+ 	 && (nregs + aligned) >= 3;
+ }
+ 
++static HOST_WIDE_INT
++ix86_x86_native_c_seh_record_offset (void)
++{
++  const struct ix86_frame &frame = cfun->machine->frame;
++
++  gcc_assert (TARGET_X86_NATIVE_C_SEH);
++  gcc_assert (frame_pointer_needed);
++
++  return (frame.stack_pointer_offset
++	  - frame.outgoing_arguments_size
++	  - frame.hard_frame_pointer_offset);
++}
++
++static rtx
++ix86_x86_native_c_seh_slot_mem (unsigned slot)
++{
++  HOST_WIDE_INT disp;
++
++  gcc_assert (slot < 4);
++  disp = -ix86_x86_native_c_seh_record_offset () + slot * UNITS_PER_WORD;
++
++  return gen_frame_mem (word_mode,
++			plus_constant (Pmode, hard_frame_pointer_rtx, disp));
++}
++
++static rtx
++ix86_x86_native_c_seh_fs0_mem (void)
++{
++  rtx mem = gen_const_mem (word_mode, const0_rtx);
++
++  set_mem_addr_space (mem, ADDR_SPACE_SEG_FS);
++  return mem;
++}
++
++static void
++ix86_emit_x86_native_c_seh_prologue (void)
++{
++  char lsda_lab[32];
++  rtx ecx, fs0, record_addr;
++  rtx prev_slot, handler_slot, table_slot, frame_slot;
++  rtx handler_sym, table_sym;
++
++  if (!TARGET_X86_NATIVE_C_SEH)
++    return;
++
++  gcc_assert (frame_pointer_needed);
++
++  ecx = gen_rtx_REG (word_mode, CX_REG);
++  fs0 = ix86_x86_native_c_seh_fs0_mem ();
++  prev_slot = ix86_x86_native_c_seh_slot_mem (0);
++  handler_slot = ix86_x86_native_c_seh_slot_mem (1);
++  table_slot = ix86_x86_native_c_seh_slot_mem (2);
++  frame_slot = ix86_x86_native_c_seh_slot_mem (3);
++  record_addr = plus_constant (Pmode, hard_frame_pointer_rtx,
++			       -ix86_x86_native_c_seh_record_offset ());
++
++  handler_sym = gen_rtx_SYMBOL_REF (Pmode, "__gcc_specific_handler_x86");
++  ASM_GENERATE_INTERNAL_LABEL (lsda_lab, "LLSDA", current_function_funcdef_no);
++  table_sym = gen_rtx_SYMBOL_REF (Pmode, ggc_strdup (lsda_lab));
++
++  emit_move_insn (ecx, fs0);
++  emit_move_insn (prev_slot, ecx);
++  emit_move_insn (handler_slot, handler_sym);
++  emit_move_insn (table_slot, table_sym);
++  emit_move_insn (frame_slot, hard_frame_pointer_rtx);
++  emit_move_insn (ecx, record_addr);
++  emit_move_insn (fs0, ecx);
++  emit_insn (gen_memory_blockage ());
++}
++
++static void
++ix86_emit_x86_native_c_seh_epilogue (void)
++{
++  rtx ecx, fs0;
++
++  if (!TARGET_X86_NATIVE_C_SEH)
++    return;
++
++  ecx = gen_rtx_REG (word_mode, CX_REG);
++  fs0 = ix86_x86_native_c_seh_fs0_mem ();
++
++  emit_move_insn (ecx, ix86_x86_native_c_seh_slot_mem (0));
++  emit_move_insn (fs0, ecx);
++  emit_insn (gen_memory_blockage ());
++}
++
+ /* Fill structure ix86_frame about frame of currently computed function.  */
+ 
+ static void
+@@ -6979,7 +7075,7 @@
+      At present we do this via a BLOCKAGE, at which point there's very little
+      scheduling that can be done, which means that there's very little point
+      in doing anything except PUSHs.  */
+-  if (TARGET_SEH)
++  if (TARGET_SEH || TARGET_X86_NATIVE_C_SEH)
+     m->use_fast_prologue_epilogue = false;
+   else if (!optimize_bb_for_size_p (ENTRY_BLOCK_PTR_FOR_FN (cfun)))
+     {
+@@ -9367,6 +9463,8 @@
+       emit_insn (gen_rtx_SET (crtl->drap_reg, t));
+     }
+ 
++  ix86_emit_x86_native_c_seh_prologue ();
++
+   /* Prevent instructions from being scheduled into register save push
+      sequence when access to the redzone area is done through frame pointer.
+      The offset between the frame pointer and the stack pointer is calculated
+@@ -9881,6 +9979,8 @@
+   using_drap = crtl->drap_reg && crtl->stack_realign_needed;
+   gcc_assert (!using_drap || m->fs.cfa_reg == crtl->drap_reg);
+ 
++  ix86_emit_x86_native_c_seh_epilogue ();
++
+   /* Determine the CFA offset of the end of the red-zone.  */
+   m->fs.red_zone_offset = 0;
+   if (ix86_using_red_zone () && crtl->args.pops_args < 65536)
+--- a/gcc/config/i386/i386.opt
++++ b/gcc/config/i386/i386.opt
+@@ -66,6 +66,13 @@
+ TargetVariable
+ bool ix86_unsafe_math_optimizations = false
+ 
++;; Internal marker for functions that use the native C __try parser path on
++;; PE/COFF i386.  Keep this as a function-specific target variable so the
++;; 32-bit native-SEH experiment stays gated to those functions instead of
++;; perturbing the default x86 MinGW unwind model.
++TargetVariable
++bool ix86_native_c_seh = false
++
+ ;; Definitions to add to the cl_target_option structure
+ ;; -march= processor
+ TargetSave
+--- a/gcc/config/mingw/winnt.cc
++++ b/gcc/config/mingw/winnt.cc
+@@ -1019,11 +1019,19 @@
+     return;
+   if (cfun->is_thunk)
+     return;
++
+   seh = cfun->machine->seh;
+   if (cold != seh->in_cold_section)
+     return;
+   XDELETE (seh);
+   cfun->machine->seh = NULL;
++
++  /* Emit a function-end label.  The xdata label is emitted by GAS in
++     seh_x64_write_function_xdata.  */
++  const char *fn_name
++    = IDENTIFIER_POINTER (DECL_ASSEMBLER_NAME (cfun->decl));
++  fprintf (f, ".L__seh_end_%s:\n", fn_name);
++
+   fputs ("\t.seh_endproc\n", f);
+ }
+ 
+@@ -1592,12 +1600,28 @@
+     return;
+ 
+   fputs ("\t.seh_handler\t", asm_out_file);
+-  output_addr_const (asm_out_file, personality);
+ 
+-#if 0
+-  /* ??? The current implementation of _GCC_specific_handler requires
+-     both except and unwind handling, regardless of which sorts the
+-     user-level function requires.  */
++  /* For C functions using SEH (__try/__except/__finally), use
++     __C_specific_handler directly (matching Clang/MSVC).
++     For C++ functions, use the language personality as before.  */
++  {
++    bool has_seh_regions = false;
++    eh_region rr;
++    FOR_ALL_EH_REGION(rr)
++      if (rr->type == ERT_CLEANUP
++	  || rr->type == ERT_TRY
++	  || (rr->type == ERT_ALLOWED_EXCEPTIONS
++	      && (rr->u.allowed.seh_filter
++		  || rr->u.allowed.seh_catchall)))
++	{ has_seh_regions = true; break; }
++    if (has_seh_regions)
++      fputs ("__C_specific_handler", asm_out_file);
++    else
++      output_addr_const (asm_out_file, personality);
++  }
++
++  /* Scan EH regions: ERT_TRY (__except) → @except,
++     ERT_CLEANUP (__finally) → @unwind.  */
+   eh_region r;
+   FOR_ALL_EH_REGION(r)
+     {
+@@ -1606,9 +1630,6 @@
+       else
+ 	flags |= 2;
+     }
+-#else
+-  flags = 3;
+-#endif
+ 
+   if (flags & 1)
+     fputs (", @unwind", asm_out_file);
+--- a/gcc/except.cc
++++ b/gcc/except.cc
+@@ -165,6 +165,7 @@
+ {
+   rtx landing_pad;
+   int action;
++  eh_region region;
+ };
+ 
+ /* In the following structure and associated functions,
+@@ -215,7 +216,7 @@
+ static void dw2_build_landing_pads (void);
+ 
+ static int collect_one_action_chain (action_hash_type *, eh_region);
+-static int add_call_site (rtx, int, int);
++static int add_call_site (rtx, int, int, eh_region);
+ 
+ static void push_uleb128 (vec<uchar, va_gc> **, unsigned int);
+ static void push_sleb128 (vec<uchar, va_gc> **, int);
+@@ -231,11 +232,13 @@
+   if (! flag_exceptions)
+     return;
+ 
+-  type_to_runtime_map = hash_map<tree_hash, tree>::create_ggc (31);
++  if (type_to_runtime_map == NULL)
++    type_to_runtime_map = hash_map<tree_hash, tree>::create_ggc (31);
+ 
+   /* Create the SjLj_Function_Context structure.  This should match
+      the definition in unwind-sjlj.c.  */
+-  if (targetm_common.except_unwind_info (&global_options) == UI_SJLJ)
++  if (targetm_common.except_unwind_info (&global_options) == UI_SJLJ
++      && sjlj_fc_type_node == NULL)
+     {
+       tree f_jbuf, f_per, f_lsda, f_prev, f_cs, f_data, tmp;
+ 
+@@ -543,6 +546,7 @@
+   new_r = gen_eh_region (old_r->type, outer);
+   bool existed = data->eh_map->put (old_r, new_r);
+   gcc_assert (!existed);
++  new_r->seh_cleanup_handler = old_r->seh_cleanup_handler;
+ 
+   switch (old_r->type)
+     {
+@@ -558,7 +562,15 @@
+ 	       during inlining, which is before filter lists are created.  */
+ 	    gcc_assert (oc->filter_list == NULL);
+ 	    nc = gen_eh_region_catch (new_r, oc->type_list);
++	    nc->seh_filter = oc->seh_filter;
++	    nc->seh_catchall = oc->seh_catchall;
+ 	    nc->label = data->label_map (oc->label, data->label_map_data);
++	    if (oc->seh_handler_label)
++	      nc->seh_handler_label
++		= data->label_map (oc->seh_handler_label,
++				   data->label_map_data);
++	    else
++	      nc->seh_handler_label = NULL_TREE;
+ 	  }
+       }
+       break;
+@@ -570,6 +582,14 @@
+ 	    = data->label_map (old_r->u.allowed.label, data->label_map_data);
+       else
+ 	new_r->u.allowed.label = NULL_TREE;
++      new_r->u.allowed.seh_filter = old_r->u.allowed.seh_filter;
++      new_r->u.allowed.seh_catchall = old_r->u.allowed.seh_catchall;
++      if (old_r->u.allowed.seh_handler_label)
++	new_r->u.allowed.seh_handler_label
++	  = data->label_map (old_r->u.allowed.seh_handler_label,
++			     data->label_map_data);
++      else
++	new_r->u.allowed.seh_handler_label = NULL_TREE;
+       break;
+ 
+     case ERT_MUST_NOT_THROW:
+@@ -982,9 +1002,17 @@
+   if (region->filter_reg)
+     {
+       rtx filter_reg;
+-      if (EH_RETURN_DATA_REGNO (1) != INVALID_REGNUM)
+-	filter_reg = gen_rtx_REG (targetm.eh_return_filter_mode (),
+-				  EH_RETURN_DATA_REGNO (1));
++      unsigned regno = EH_RETURN_DATA_REGNO (1);
++
++      /* 32-bit native Windows SEH resumes __except handlers through
++	 RtlUnwind's ReturnValue channel, which restores %eax rather than
++	 the generic second eh-return data register.  Keep this x86 native
++	 C SEH-only so non-SEH and other EH models keep the usual mapping.  */
++      if (TARGET_X86_NATIVE_C_SEH)
++	regno = EH_RETURN_DATA_REGNO (0);
++
++      if (regno != INVALID_REGNUM)
++	filter_reg = gen_rtx_REG (targetm.eh_return_filter_mode (), regno);
+       else
+ 	/* The target must be doing something special.  Submit a dummy.  */
+ 	filter_reg = constm1_rtx;
+@@ -1079,7 +1107,8 @@
+ 	  call_site = -1;
+ 	/* Otherwise, look it up in the table.  */
+ 	else
+-	  call_site = add_call_site (GEN_INT (disp_index), action, 0);
++	  call_site = add_call_site (GEN_INT (disp_index), action, 0,
++				     lp->region);
+ 	sjlj_lp_call_site_index[i] = call_site;
+ 
+ 	disp_index++;
+@@ -2507,13 +2536,14 @@
+ }
+ 
+ static int
+-add_call_site (rtx landing_pad, int action, int section)
++add_call_site (rtx landing_pad, int action, int section, eh_region region)
+ {
+   call_site_record record;
+ 
+   record = ggc_alloc<call_site_record_d> ();
+   record->landing_pad = landing_pad;
+   record->action = action;
++  record->region = region;
+ 
+   vec_safe_push (crtl->eh.call_site_record_v[section], record);
+ 
+@@ -2657,7 +2687,7 @@
+ 		gcc_assert (this_action != -1
+ 			    && last_action == (first_no_action_insn
+ 					       ? -1 : -3));
+-		call_site = add_call_site (NULL_RTX, 0, 0);
++		call_site = add_call_site (NULL_RTX, 0, 0, NULL);
+ 		note = emit_note_before (NOTE_INSN_EH_REGION_BEG,
+ 					 first_no_action_insn_before_switch);
+ 		NOTE_EH_HANDLER (note) = call_site;
+@@ -2679,7 +2709,7 @@
+ 		/* If we delayed the creation of the begin, do it now.  */
+ 		if (first_no_action_insn)
+ 		  {
+-		    call_site = add_call_site (NULL_RTX, 0, cur_sec);
++		    call_site = add_call_site (NULL_RTX, 0, cur_sec, NULL);
+ 		    note = emit_note_before (NOTE_INSN_EH_REGION_BEG,
+ 					     first_no_action_insn);
+ 		    NOTE_EH_HANDLER (note) = call_site;
+@@ -2696,7 +2726,7 @@
+ 	      {
+ 		call_site = add_call_site (this_landing_pad,
+ 					   this_action < 0 ? 0 : this_action,
+-					   cur_sec);
++					   cur_sec, region);
+ 		note = emit_note_before (NOTE_INSN_EH_REGION_BEG, iter);
+ 		NOTE_EH_HANDLER (note) = call_site;
+ 	      }
+@@ -3231,6 +3261,229 @@
+     }
+ }
+ 
++static eh_landing_pad
++get_seh_region_landing_pad (eh_region region)
++{
++  eh_landing_pad lp;
++
++  for (lp = region ? region->landing_pads : NULL; lp; lp = lp->next_lp)
++    if (lp->landing_pad)
++      return lp;
++
++  return NULL;
++}
++
++static eh_catch
++get_seh_except_catch (eh_region region)
++{
++  eh_catch c;
++
++  if (!region || region->type != ERT_TRY)
++    return NULL;
++
++  c = region->u.eh_try.first_catch;
++  if (!c || c->next_catch || c->type_list != NULL)
++    return NULL;
++
++  if (!c->seh_filter && !c->seh_catchall)
++    return NULL;
++
++  return c;
++}
++
++static bool
++get_seh_allowed_except (eh_region region, tree *seh_filter_p,
++			  bool *seh_catchall_p, rtx_code_label **jump_target_p)
++{
++  rtx_insn *label;
++  eh_landing_pad lp;
++
++  if (!region || region->type != ERT_ALLOWED_EXCEPTIONS)
++    return false;
++
++  if (!region->u.allowed.seh_filter && !region->u.allowed.seh_catchall)
++    return false;
++
++  if (TARGET_X86_NATIVE_C_SEH)
++    {
++      lp = get_seh_region_landing_pad (region);
++      if (lp && lp->landing_pad)
++	*jump_target_p = lp->landing_pad;
++      else
++	{
++	  if (!region->u.allowed.seh_handler_label)
++	    return false;
++
++	  label = label_rtx (region->u.allowed.seh_handler_label);
++	  if (!label)
++	    return false;
++	  *jump_target_p = as_a <rtx_code_label *> (label);
++	}
++    }
++  else
++    {
++      if (!region->u.allowed.seh_handler_label)
++	return false;
++
++      label = label_rtx (region->u.allowed.seh_handler_label);
++      if (!label)
++	return false;
++      *jump_target_p = as_a <rtx_code_label *> (label);
++    }
++
++  *seh_filter_p = region->u.allowed.seh_filter;
++  *seh_catchall_p = region->u.allowed.seh_catchall;
++  return true;
++}
++
++static bool
++get_seh_except_region (eh_region region, tree *seh_filter_p,
++			 bool *seh_catchall_p, rtx_code_label **jump_target_p)
++{
++  eh_catch c;
++  rtx_insn *label;
++  eh_landing_pad lp;
++
++  if (!region)
++    return false;
++
++  c = get_seh_except_catch (region);
++  if (c)
++    {
++      if (TARGET_X86_NATIVE_C_SEH)
++	{
++	  lp = get_seh_region_landing_pad (region);
++	  if (lp && lp->landing_pad)
++	    *jump_target_p = lp->landing_pad;
++	  else if (c->seh_handler_label)
++	    {
++	      label = label_rtx (c->seh_handler_label);
++	      if (!label)
++		return false;
++	      *jump_target_p = as_a <rtx_code_label *> (label);
++	    }
++	  else
++	    return false;
++	}
++      else if (c->seh_handler_label)
++	{
++	  label = label_rtx (c->seh_handler_label);
++	  if (!label)
++	    return false;
++	  *jump_target_p = as_a <rtx_code_label *> (label);
++	}
++      else
++	{
++	  lp = get_seh_region_landing_pad (region);
++	  if (!lp || !lp->landing_pad)
++	    return false;
++	  *jump_target_p = lp->landing_pad;
++	}
++
++      *seh_filter_p = c->seh_filter;
++      *seh_catchall_p = c->seh_catchall;
++      return true;
++    }
++
++  return get_seh_allowed_except (region, seh_filter_p,
++				 seh_catchall_p, jump_target_p);
++}
++
++static int
++count_seh_scope_records (eh_region region)
++{
++  int count = 0;
++  tree seh_filter;
++  bool seh_catchall;
++  rtx_code_label *jump_target;
++
++  for (; region; region = region->outer)
++    {
++      if (region->type == ERT_CLEANUP)
++	{
++	  if (get_seh_region_landing_pad (region))
++	    count++;
++	}
++      else if (get_seh_except_region (region, &seh_filter,
++				      &seh_catchall, &jump_target))
++	count++;
++    }
++
++  return count;
++}
++
++static void
++output_seh_scope_record (const char *reg_start_lab, const char *reg_end_lab,
++			 eh_region region)
++{
++  eh_landing_pad lp = get_seh_region_landing_pad (region);
++  char lp_lab[32];
++  tree seh_filter;
++  bool seh_catchall;
++  rtx_code_label *jump_target;
++
++  /* BeginAddress and EndAddress as RVAs via .rva relocation.  */
++  fprintf (asm_out_file, "\t.rva\t");
++  assemble_name (asm_out_file, reg_start_lab);
++  fprintf (asm_out_file, "\t%s BeginAddress\n", ASM_COMMENT_START);
++  /* EndAddress +1: __C_specific_handler uses exclusive upper bound
++     (ControlPc < EndAddress).  For CALL instructions, ControlPc is
++     the return address which may equal the label position.  */
++  fprintf (asm_out_file, "\t.rva\t");
++  assemble_name (asm_out_file, reg_end_lab);
++  fprintf (asm_out_file, "+1\t%s EndAddress\n", ASM_COMMENT_START);
++
++  if (region->type == ERT_CLEANUP)
++    {
++      fprintf (asm_out_file, "\t.rva\t");
++      if (region->seh_cleanup_handler)
++	{
++	  assemble_name (asm_out_file,
++			 IDENTIFIER_POINTER (DECL_ASSEMBLER_NAME
++					     (region->seh_cleanup_handler)));
++	  fprintf (asm_out_file,
++		   "\t%s HandlerAddress (finally helper)\n",
++		   ASM_COMMENT_START);
++	}
++      else
++	{
++	  gcc_assert (lp && lp->landing_pad);
++	  ASM_GENERATE_INTERNAL_LABEL (lp_lab, "L",
++				       CODE_LABEL_NUMBER (lp->landing_pad));
++	  assemble_name (asm_out_file, lp_lab);
++	  fprintf (asm_out_file, "\t%s HandlerAddress (finally)\n",
++		   ASM_COMMENT_START);
++	}
++      dw2_asm_output_data (4, 0, "JumpTarget (0 = finally)");
++      return;
++    }
++
++  gcc_assert (get_seh_except_region (region, &seh_filter,
++				     &seh_catchall, &jump_target));
++  ASM_GENERATE_INTERNAL_LABEL (lp_lab, "L",
++			       CODE_LABEL_NUMBER (jump_target));
++
++  if (seh_filter)
++    {
++      fprintf (asm_out_file, "\t.rva\t");
++      assemble_name (asm_out_file,
++		     IDENTIFIER_POINTER (DECL_ASSEMBLER_NAME (seh_filter)));
++      fprintf (asm_out_file, "\t%s HandlerAddress (filter)\n",
++	       ASM_COMMENT_START);
++    }
++  else if (seh_catchall)
++    {
++      dw2_asm_output_data (4, 1,
++			   "HandlerAddress (catch-all / EXECUTE_HANDLER)");
++    }
++  else
++    dw2_asm_output_data (4, 0, "HandlerAddress (CONTINUE_SEARCH)");
++
++  fprintf (asm_out_file, "\t.rva\t");
++  assemble_name (asm_out_file, lp_lab);
++  fprintf (asm_out_file, "\t%s JumpTarget\n", ASM_COMMENT_START);
++}
++
+ /* Output an exception table for the current function according to SECTION,
+    switching back and forth from the function section appropriately.
+ 
+@@ -3242,6 +3495,21 @@
+ void
+ output_function_exception_table (int section)
+ {
++  if (TARGET_X86_NATIVE_C_SEH
++      && !crtl->uses_eh_lsda
++      && targetm_common.except_unwind_info (&global_options) != UI_NONE)
++    {
++      const char *fnname = get_fnname_from_decl (current_function_decl);
++
++      switch_to_exception_section (fnname);
++      targetm.asm_out.emit_except_table_label (asm_out_file);
++      targetm.asm_out.internal_label (asm_out_file, "LLSDA",
++				      current_function_funcdef_no);
++      dw2_asm_output_data (4, 0, "scope table count");
++      switch_to_section (current_function_section ());
++      return;
++    }
++
+   /* Not all functions need anything.  */
+   if (!crtl->uses_eh_lsda
+       || targetm_common.except_unwind_info (&global_options) == UI_NONE)
+@@ -3267,7 +3535,67 @@
+   /* If the target wants a label to begin the table, emit it here.  */
+   targetm.asm_out.emit_except_table_label (asm_out_file);
+ 
+-  /* Do the real work.  */
++  /* Do the real work.  For Windows SEH, emit scope tables instead
++     of LSDA when __C_specific_handler is the personality.  */
++#if defined(TARGET_SEH) || defined(TARGET_X86_NATIVE_C_SEH)
++  if (TARGET_SEH || TARGET_X86_NATIVE_C_SEH)
++    {
++      if (TARGET_X86_NATIVE_C_SEH)
++	targetm.asm_out.internal_label (asm_out_file, "LLSDA",
++					current_function_funcdef_no);
++
++      /* Emit __C_specific_handler scope table format:
++	 .long COUNT
++	 .rva BeginAddress, EndAddress, HandlerAddress, JumpTarget
++	 All addresses are RVAs (relative to image base) via .rva
++	 relocations, matching Clang/MSVC convention.  */
++      int n = vec_safe_length (crtl->eh.call_site_record_v[section]);
++      int scope_count = 0;
++      tree seh_filter;
++      bool seh_catchall;
++      rtx_code_label *jump_target;
++
++      for (int i = 0; i < n; i++)
++	{
++	  struct call_site_record_d *cs
++	    = (*crtl->eh.call_site_record_v[section])[i];
++	  scope_count += count_seh_scope_records (cs->region);
++	}
++
++      dw2_asm_output_data (4, scope_count, "scope table count");
++
++      for (int i = 0; i < n; i++)
++	{
++	  struct call_site_record_d *cs
++	    = (*crtl->eh.call_site_record_v[section])[i];
++	  char reg_start_lab[32], reg_end_lab[32];
++
++	  ASM_GENERATE_INTERNAL_LABEL (reg_start_lab, "LEHB",
++				       call_site_base + i);
++	  ASM_GENERATE_INTERNAL_LABEL (reg_end_lab, "LEHE",
++				       call_site_base + i);
++
++	  for (eh_region region = cs->region; region; region = region->outer)
++	    {
++	      if (region->type == ERT_CLEANUP)
++		{
++		  if (get_seh_region_landing_pad (region))
++		    output_seh_scope_record (reg_start_lab, reg_end_lab,
++					     region);
++		}
++	      else if (get_seh_except_region (region, &seh_filter,
++					      &seh_catchall, &jump_target))
++		output_seh_scope_record (reg_start_lab, reg_end_lab, region);
++	    }
++	}
++      /* Advance call_site_base so subsequent functions in the same
++	 translation unit get unique .LEHB/.LEHE label numbers.
++	 The LSDA and SJLJ paths do this inside their output functions,
++	 but the SEH path emits labels directly.  */
++      call_site_base += n;
++    }
++  else
++#endif
+   output_one_function_exception_table (section);
+ 
+   switch_to_section (current_function_section ());
+--- a/gcc/except.h
++++ b/gcc/except.h
+@@ -107,10 +107,23 @@
+      compared against the __builtin_eh_filter value.  */
+   tree filter_list;
+ 
++  /* Native Windows SEH filter helper for a C __except(expr) region.
++     When non-NULL, this is the outlined __filt_* function referenced by
++     the scope table's FilterFunction field.  */
++  tree seh_filter;
++
++  /* True when this is a native Windows SEH catch-all handler that should
++     use the runtime default filter helper.  */
++  bool seh_catchall;
++
+   /* The code that should be executed if this catch handler matches the
+      thrown exception.  This label is only maintained until
+      pass_lower_eh_dispatch, at which point it is cleared.  */
+   tree label;
++
++  /* Preserve the handler entry label for native SEH scope-table emission
++     after EH_DISPATCH lowering clears LABEL for CFG purposes.  */
++  tree seh_handler_label;
+ };
+ 
+ /* Describes one exception region.  */
+@@ -150,6 +163,16 @@
+ 	 by assign_filter_values and is to be compared against the
+ 	 __builtin_eh_filter value.  */
+       int filter;
++      /* Native Windows SEH filter helper for a C __except(expr) region.
++	 When non-NULL, this is the outlined __filt_* function referenced by
++	 the scope table's FilterFunction field.  */
++      tree seh_filter;
++      /* True when this is a native Windows SEH catch-all handler that
++	 should use the runtime default filter helper.  */
++      bool seh_catchall;
++      /* Preserve the handler label for native SEH scope-table emission
++	 after EH_DISPATCH lowering clears LABEL for CFG purposes.  */
++      tree seh_handler_label;
+     } GTY ((tag ("ERT_ALLOWED_EXCEPTIONS"))) allowed;
+ 
+     struct eh_region_u_must_not_throw {
+@@ -169,6 +192,12 @@
+   /* The list of landing pads associated with this region.  */
+   struct eh_landing_pad_d *landing_pads;
+ 
++  /* Native Windows SEH cleanup helper for a C __finally region.
++     When non-NULL, this is the outlined __fin_* function referenced by
++     the scope table's HandlerAddress field instead of an in-function
++     landing pad label.  */
++  tree seh_cleanup_handler;
++
+   /* EXC_PTR and FILTER values copied from the runtime for this region.
+      Each region gets its own psuedos so that if there are nested exceptions
+      we do not overwrite the values of the first exception.  */
+--- a/gcc/function.cc
++++ b/gcc/function.cc
+@@ -85,6 +85,7 @@
+ #include "value-range.h"
+ #include "gimple-range.h"
+ #include "insn-attr.h"
++#include "tree-hash-traits.h"
+ 
+ /* So we can assign to cfun in this file.  */
+ #undef cfun
+@@ -132,6 +133,11 @@
+   hash_table<insn_cache_hasher> *prologue_insn_hash;
+ static GTY((cache))
+   hash_table<insn_cache_hasher> *epilogue_insn_hash;
++
++/* Native x86 C SEH is parser-gated.  Record exactly which functions were
++   marked so shared middle-end code can query the state without depending on
++   frontend-specific objects.  */
++static hash_set<tree> *native_seh_functions;
+ 
+ 
+ hash_table<used_type_hasher> *types_used_by_vars_hash = NULL;
+@@ -155,6 +161,33 @@
+ static void do_clobber_return_reg (rtx, void *);
+ static void do_use_return_reg (rtx, void *);
+ 
++void
++mark_function_native_seh (tree fn_decl)
++{
++  if (!fn_decl || TREE_CODE (fn_decl) != FUNCTION_DECL)
++    return;
++
++  if (!native_seh_functions)
++    native_seh_functions = new hash_set<tree>;
++
++  native_seh_functions->add (fn_decl);
++}
++
++bool
++decl_has_native_seh (tree fn_decl)
++{
++  return (fn_decl
++	  && TREE_CODE (fn_decl) == FUNCTION_DECL
++	  && native_seh_functions
++	  && native_seh_functions->contains (fn_decl));
++}
++
++bool
++current_function_has_native_seh (void)
++{
++  return decl_has_native_seh (current_function_decl);
++}
++
+ 
+ /* Stack of nested functions.  */
+ /* Keep track of the cfun stack.  */
+--- a/gcc/function.h
++++ b/gcc/function.h
+@@ -86,6 +86,10 @@
+ 
+ extern GTY ((length ("crtl->emit.x_reg_rtx_no"))) rtx * regno_reg_rtx;
+ 
++extern void mark_function_native_seh (tree);
++extern bool decl_has_native_seh (tree);
++extern bool current_function_has_native_seh (void);
++
+ /* For backward compatibility... eventually these should all go away.  */
+ #define reg_rtx_no (crtl->emit.x_reg_rtx_no)
+ 
+--- a/gcc/lto-streamer-in.cc
++++ b/gcc/lto-streamer-in.cc
+@@ -712,6 +712,9 @@
+       n->type_list = stream_read_tree (ib, data_in);
+       n->filter_list = stream_read_tree (ib, data_in);
+       n->label = stream_read_tree (ib, data_in);
++      n->seh_filter = stream_read_tree (ib, data_in);
++      n->seh_handler_label = stream_read_tree (ib, data_in);
++      n->seh_catchall = streamer_read_uhwi (ib);
+ 
+       /* Register all the types in N->FILTER_LIST.  */
+       for (list = n->filter_list; list; list = TREE_CHAIN (list))
+@@ -783,6 +786,9 @@
+ 	  r->u.allowed.type_list = stream_read_tree (ib, data_in);
+ 	  r->u.allowed.label = stream_read_tree (ib, data_in);
+ 	  r->u.allowed.filter = streamer_read_uhwi (ib);
++	  r->u.allowed.seh_filter = stream_read_tree (ib, data_in);
++	  r->u.allowed.seh_handler_label = stream_read_tree (ib, data_in);
++	  r->u.allowed.seh_catchall = streamer_read_uhwi (ib);
+ 
+ 	  for (l = r->u.allowed.type_list; l ; l = TREE_CHAIN (l))
+ 	    add_type_for_runtime (TREE_VALUE (l));
+@@ -804,6 +810,7 @@
+     }
+ 
+   r->landing_pads = (eh_landing_pad) (intptr_t) streamer_read_hwi (ib);
++  r->seh_cleanup_handler = stream_read_tree (ib, data_in);
+ 
+   return r;
+ }
+--- a/gcc/lto-streamer-out.cc
++++ b/gcc/lto-streamer-out.cc
+@@ -1904,6 +1904,9 @@
+       stream_write_tree (ob, n->type_list, true);
+       stream_write_tree (ob, n->filter_list, true);
+       stream_write_tree (ob, n->label, true);
++      stream_write_tree (ob, n->seh_filter, true);
++      stream_write_tree (ob, n->seh_handler_label, true);
++      streamer_write_uhwi (ob, n->seh_catchall);
+     }
+ 
+   streamer_write_record_start (ob, LTO_null);
+@@ -1963,6 +1966,9 @@
+       stream_write_tree (ob, r->u.allowed.type_list, true);
+       stream_write_tree (ob, r->u.allowed.label, true);
+       streamer_write_uhwi (ob, r->u.allowed.filter);
++      stream_write_tree (ob, r->u.allowed.seh_filter, true);
++      stream_write_tree (ob, r->u.allowed.seh_handler_label, true);
++      streamer_write_uhwi (ob, r->u.allowed.seh_catchall);
+     }
+   else if (r->type == ERT_MUST_NOT_THROW)
+     {
+@@ -1976,6 +1982,8 @@
+     streamer_write_hwi (ob, r->landing_pads->index);
+   else
+     streamer_write_zero (ob);
++
++  stream_write_tree (ob, r->seh_cleanup_handler, true);
+ }
+ 
+ 
+--- a/gcc/tree-eh.cc
++++ b/gcc/tree-eh.cc
+@@ -33,6 +33,7 @@
+ #include "calls.h"
+ #include "except.h"
+ #include "cfganal.h"
++#include "common/common-target.h"
+ #include "cfgcleanup.h"
+ #include "tree-eh.h"
+ #include "gimple-iterator.h"
+@@ -1648,6 +1649,194 @@
+   return (reg && reg->type == ERT_MUST_NOT_THROW);
+ }
+ 
++/* Return the helper that should be used as the cleanup entry in the SEH
++   scope table for DECL, if any.  */
++
++static tree
++get_seh_cleanup_unwind_handler (tree decl)
++{
++  tree attr;
++
++  if (!decl)
++    return NULL_TREE;
++
++  if (DECL_ARTIFICIAL (decl) && DECL_NAME (decl)
++      && startswith (IDENTIFIER_POINTER (DECL_NAME (decl)), "__fin_"))
++    return decl;
++
++  attr = lookup_attribute ("seh_unwind_handler", DECL_ATTRIBUTES (decl));
++  if (!attr)
++    return NULL_TREE;
++
++  attr = TREE_VALUE (attr);
++  if (!attr)
++    return NULL_TREE;
++
++  attr = TREE_VALUE (attr);
++  return (attr && TREE_CODE (attr) == FUNCTION_DECL) ? attr : NULL_TREE;
++}
++
++/* Scan SEQ for a direct call to an outlined __fin_* helper and return the
++   cleanup entry that should be used in the SEH scope table.  */
++
++static tree
++find_seh_cleanup_unwind_handler (gimple_seq seq)
++{
++  gimple_stmt_iterator gsi;
++
++  for (gsi = gsi_start (seq); !gsi_end_p (gsi); gsi_next (&gsi))
++    {
++      gimple *stmt = gsi_stmt (gsi);
++      tree decl, helper;
++
++      switch (gimple_code (stmt))
++	{
++	case GIMPLE_BIND:
++	  helper = find_seh_cleanup_unwind_handler
++	    (gimple_bind_body (as_a <gbind *> (stmt)));
++	  if (helper)
++	    return helper;
++	  break;
++
++	case GIMPLE_CALL:
++	  decl = gimple_call_fndecl (as_a <gcall *> (stmt));
++	  helper = get_seh_cleanup_unwind_handler (decl);
++	  if (helper)
++	    return helper;
++	  break;
++
++	case GIMPLE_TRY:
++	  helper = find_seh_cleanup_unwind_handler
++	    (gimple_try_eval (as_a <gtry *> (stmt)));
++	  if (!helper)
++	    helper = find_seh_cleanup_unwind_handler
++	      (gimple_try_cleanup (as_a <gtry *> (stmt)));
++	  if (helper)
++	    return helper;
++	  break;
++
++	default:
++	  break;
++	}
++    }
++
++  return NULL_TREE;
++}
++
++/* Create an outlined funclet function for a SEH __finally body.
++   Returns the FUNCTION_DECL of the outlined function, or NULL_TREE
++   if outlining is not possible.
++
++   The outlined function has the signature:
++     void __fin_PARENTNAME(unsigned char abnormal, void *frame_ptr)
++
++   The finally body is COPIED (not moved) to the new function.
++   Variable references that access parent locals are rewritten to
++   access them through frame_ptr (passed as the EstablisherFrame
++   by __C_specific_handler during unwind).
++
++   This follows the Clang/MSVC model where each __finally body is a
++   separate function with its own .pdata entry.  */
++
++static tree
++create_seh_finally_funclet (gtry *tp)
++{
++  static int funclet_id = 0;
++  char name_buf[256];
++  tree parent_name = DECL_NAME (current_function_decl);
++
++  /* Build the funclet function name: __fin_PARENT_N.  */
++  snprintf (name_buf, sizeof (name_buf), "__fin_%s.%d",
++	    parent_name ? IDENTIFIER_POINTER (parent_name) : "anon",
++	    funclet_id++);
++
++  /* Function type: void (unsigned char abnormal, void *frame_ptr).  */
++  tree fn_type = build_function_type_list (void_type_node,
++					   unsigned_type_node,
++					   ptr_type_node,
++					   NULL_TREE);
++
++  tree fn_decl = build_decl (gimple_location (tp), FUNCTION_DECL,
++			     get_identifier (name_buf), fn_type);
++
++  TREE_STATIC (fn_decl) = 1;
++  TREE_USED (fn_decl) = 1;
++  DECL_ARTIFICIAL (fn_decl) = 1;
++  TREE_PUBLIC (fn_decl) = 0;
++  DECL_UNINLINABLE (fn_decl) = 1;
++  DECL_EXTERNAL (fn_decl) = 0;
++  DECL_CONTEXT (fn_decl) = NULL_TREE;
++  DECL_INITIAL (fn_decl) = make_node (BLOCK);
++  BLOCK_SUPERCONTEXT (DECL_INITIAL (fn_decl)) = fn_decl;
++
++  /* Copy optimization and target attributes from parent.  */
++  DECL_FUNCTION_SPECIFIC_OPTIMIZATION (fn_decl)
++    = DECL_FUNCTION_SPECIFIC_OPTIMIZATION (current_function_decl);
++  DECL_FUNCTION_SPECIFIC_TARGET (fn_decl)
++    = DECL_FUNCTION_SPECIFIC_TARGET (current_function_decl);
++
++  /* Create parameters.  */
++  tree parm_abnormal = build_decl (UNKNOWN_LOCATION, PARM_DECL,
++				   get_identifier ("__abnormal"),
++				   unsigned_type_node);
++  DECL_CONTEXT (parm_abnormal) = fn_decl;
++  DECL_ARG_TYPE (parm_abnormal) = unsigned_type_node;
++
++  tree parm_frame = build_decl (UNKNOWN_LOCATION, PARM_DECL,
++				get_identifier ("__frame_ptr"),
++				ptr_type_node);
++  DECL_CONTEXT (parm_frame) = fn_decl;
++  DECL_ARG_TYPE (parm_frame) = ptr_type_node;
++
++  DECL_ARGUMENTS (fn_decl) = parm_abnormal;
++  DECL_CHAIN (parm_abnormal) = parm_frame;
++
++  /* Set up DECL_RESULT (required before allocate_struct_function).  */
++  tree result_decl = build_decl (UNKNOWN_LOCATION, RESULT_DECL,
++				 NULL_TREE, void_type_node);
++  DECL_CONTEXT (result_decl) = fn_decl;
++  DECL_RESULT (fn_decl) = result_decl;
++
++  /* Allocate the struct function for the funclet.  */
++  allocate_struct_function (fn_decl, false);
++  push_cfun (DECL_STRUCT_FUNCTION (fn_decl));
++
++  /* Copy the finally body GIMPLE into the new function.
++     copy_gimple_seq_and_replace_locals creates new locals for any
++     declarations in the copied sequence. Parent-function variables
++     referenced in the finally body remain as-is (they'll be resolved
++     by the nested function / static chain mechanism, or flagged as
++     errors during compilation — this is a known limitation that
++     will be addressed when EstablisherFrame-based access is added).  */
++  gimple_seq finally_body = gimple_try_cleanup (tp);
++  gimple_seq funclet_body = copy_gimple_seq_and_replace_locals (finally_body);
++
++  /* Wrap in a return statement.  */
++  gimple *ret_stmt = gimple_build_return (NULL_TREE);
++  gimple_seq_add_stmt (&funclet_body, ret_stmt);
++
++  /* Set the function body.  */
++  gbind *bind = gimple_build_bind (NULL_TREE, funclet_body,
++				   DECL_INITIAL (fn_decl));
++  DECL_SAVED_TREE (fn_decl) = (tree) bind;
++  cfun->function_end_locus = gimple_location (tp);
++
++  pop_cfun ();
++
++  /* Register with the call graph and mark for output.  */
++  cgraph_node *node = cgraph_node::get_create (fn_decl);
++  node->local = true;
++  node->lowered = true;
++
++  /* Gimplify and lower the funclet body.  */
++  gimplify_function_tree (fn_decl);
++
++  /* Add to cgraph for compilation — this ensures .seh_proc is emitted.  */
++  cgraph_node::finalize_function (fn_decl, true);
++
++  return fn_decl;
++}
++
+ /* A subroutine of lower_eh_constructs_1.  Lower a GIMPLE_TRY_FINALLY nodes
+    to a sequence of labels and blocks, plus the exception region trees
+    that record all the magic.  This is complicated by the need to
+@@ -1670,6 +1859,8 @@
+   if (using_eh_for_cleanups_p () && !cleanup_is_dead_in (state))
+     {
+       this_tf.region = gen_eh_region_cleanup (state->cur_region);
++      this_tf.region->seh_cleanup_handler
++	= find_seh_cleanup_unwind_handler (gimple_try_cleanup (tp));
+       this_state.cur_region = this_tf.region;
+     }
+   else
+@@ -1711,20 +1902,22 @@
+       gimple_seq_add_seq (&this_tf.top_p_seq, gimple_try_eval (tp));
+       gimple_try_set_cleanup (tp, NULL);
+     }
+-  /* If the finally block doesn't fall through, then any destination
+-     we might try to impose there isn't reached either.  There may be
+-     some minor amount of cleanup and redirection still needed.  */
+-  else if (!gimple_seq_may_fallthru (gimple_try_cleanup (tp)))
+-    lower_try_finally_nofallthru (state, &this_tf);
+-
+-  /* We can easily special-case redirection to a single destination.  */
+-  else if (ndests == 1)
+-    lower_try_finally_onedest (state, &this_tf);
+-  else if (decide_copy_try_finally (ndests, this_tf.may_throw,
+-				    gimple_try_cleanup (tp)))
+-    lower_try_finally_copy (state, &this_tf);
+   else
+-    lower_try_finally_switch (state, &this_tf);
++    {
++      /* TODO: For SEH targets, outline the __finally body as a separate
++	 funclet function (__fin_*) with its own .pdata entry.
++	 For now, use inline finally (standard GCC behavior).  */
++      /* Standard lowering of the (possibly replaced) finally body.  */
++      if (!gimple_seq_may_fallthru (gimple_try_cleanup (tp)))
++	lower_try_finally_nofallthru (state, &this_tf);
++      else if (ndests == 1)
++	lower_try_finally_onedest (state, &this_tf);
++      else if (decide_copy_try_finally (ndests, this_tf.may_throw,
++					gimple_try_cleanup (tp)))
++	lower_try_finally_copy (state, &this_tf);
++      else
++	lower_try_finally_switch (state, &this_tf);
++    }
+ 
+   /* If someone requested we add a label at the end of the transformed
+      block, do so.  */
+@@ -1757,6 +1950,91 @@
+   return this_tf.top_p_seq;
+ }
+ 
++/* Native C __except regions are carried through GIMPLE as a single-element
++   TREE_LIST marker in the catch types operand.  TREE_PURPOSE is the
++   outlined __filt_* helper, or NULL for __except(EXCEPTION_EXECUTE_HANDLER).
++   TREE_VALUE is integer_one_node when a raw catch-all handler should seed
++   handler-side exception state for GetExceptionCode() from the native
++   handler entry registers.  Strip that marker before building the generic EH
++   region and return the SEH-specific metadata to the caller.  */
++
++static void
++extract_seh_filter_marker (tree *types_p, tree *seh_filter_p,
++			   bool *seh_catchall_p,
++			   bool *seh_handler_seed_p)
++{
++  tree types = *types_p;
++
++  *seh_filter_p = NULL_TREE;
++  *seh_catchall_p = false;
++  *seh_handler_seed_p = false;
++
++  if (!types
++      || TREE_CODE (types) != TREE_LIST
++      || TREE_CHAIN (types) != NULL_TREE)
++    return;
++
++  tree marker = TREE_PURPOSE (types);
++  tree value = TREE_VALUE (types);
++  if (value != NULL_TREE
++      && !(TREE_CODE (value) == INTEGER_CST && integer_onep (value)))
++    return;
++
++  if (marker == NULL_TREE || TREE_CODE (marker) == FUNCTION_DECL)
++    {
++      *types_p = NULL_TREE;
++      *seh_filter_p = marker;
++      *seh_catchall_p = (marker == NULL_TREE);
++      *seh_handler_seed_p = (value != NULL_TREE);
++    }
++}
++
++/* Create a dedicated native SEH scope-table entry label.
++
++   This must remain distinct from the normal CFG block label so the scope
++   table can jump directly to the user handler body even if later CFG cleanup
++   merges or rethreads surrounding dispatch blocks.  Mark it nonlocal so
++   gimple_block_label ignores it for normal branch targets, and non-artificial
++   plus forced so generic block-merging does not absorb it away.  */
++
++static tree
++create_seh_handler_label (location_t loc)
++{
++  tree lab = build_decl (loc, LABEL_DECL, NULL_TREE, void_type_node);
++
++  DECL_IGNORED_P (lab) = 1;
++  DECL_CONTEXT (lab) = current_function_decl;
++  DECL_NONLOCAL (lab) = 1;
++  FORCED_LABEL (lab) = 1;
++  return lab;
++}
++
++static void
++insert_seh_handler_anchor (gimple_seq *seq, location_t loc,
++			   bool seed_handler_state, unsigned int anchor_id)
++{
++  if (seed_handler_state)
++    {
++      tree enter_id = get_identifier ("__gcc_seh_enter_handler");
++      tree enter_type = build_function_type_list (void_type_node, NULL_TREE);
++      tree enter_decl = build_decl (loc, FUNCTION_DECL, enter_id, enter_type);
++
++      TREE_PUBLIC (enter_decl) = 1;
++      DECL_EXTERNAL (enter_decl) = 1;
++
++      gcall *seed = gimple_build_call (enter_decl, 0);
++      gimple_set_location (seed, loc);
++      gimple_seq_add_stmt (seq, seed);
++    }
++
++  char *asm_text = xasprintf ("nop # seh_anchor_%u", anchor_id);
++  gasm *anchor = gimple_build_asm_vec (asm_text, NULL, NULL, NULL, NULL);
++  free (asm_text);
++  gimple_asm_set_volatile (anchor, true);
++  gimple_set_location (anchor, loc);
++  gimple_seq_add_stmt (seq, anchor);
++}
++
+ /* A subroutine of lower_eh_constructs_1.  Lower a GIMPLE_TRY_CATCH with a
+    list of GIMPLE_CATCH to a sequence of labels and blocks, plus the
+    exception region trees that records all the magic.  */
+@@ -1810,18 +2088,40 @@
+       eh_catch c;
+       gcatch *catch_stmt;
+       gimple_seq handler;
++      tree catch_types, seh_filter;
++      bool seh_catchall, seh_handler_seed;
+ 
+       catch_stmt = as_a <gcatch *> (gsi_stmt (gsi));
+       if (catch_loc == UNKNOWN_LOCATION)
+ 	catch_loc = gimple_location (catch_stmt);
+-      c = gen_eh_region_catch (try_region, gimple_catch_types (catch_stmt));
++      catch_types = gimple_catch_types (catch_stmt);
++      extract_seh_filter_marker (&catch_types, &seh_filter, &seh_catchall,
++				 &seh_handler_seed);
++      c = gen_eh_region_catch (try_region, catch_types);
++      c->seh_filter = seh_filter;
++      c->seh_catchall = seh_catchall;
+ 
+       handler = gimple_catch_handler (catch_stmt);
+       lower_eh_constructs_1 (&this_state, &handler);
+ 
+       c->label = create_artificial_label (UNKNOWN_LOCATION);
++      if (seh_filter || seh_catchall)
++	c->seh_handler_label = create_seh_handler_label
++	  (gimple_location (catch_stmt));
+       x = gimple_build_label (c->label);
+       gimple_seq_add_stmt (&new_seq, x);
++      if (c->seh_handler_label)
++	{
++	  x = gimple_build_goto (c->seh_handler_label);
++	  gimple_set_location (x, gimple_location (catch_stmt));
++	  gimple_seq_add_stmt (&new_seq, x);
++	  x = gimple_build_label (c->seh_handler_label);
++	  gimple_seq_add_stmt (&new_seq, x);
++	}
++      if (seh_filter || seh_catchall)
++	insert_seh_handler_anchor (&new_seq, gimple_location (catch_stmt),
++				   seh_handler_seed,
++				   DECL_UID (c->label));
+ 
+       gimple_seq_add_seq (&new_seq, handler);
+ 
+@@ -1861,13 +2161,20 @@
+   eh_region this_region = NULL;
+   gimple *inner, *x;
+   gimple_seq new_seq;
++  tree allowed_types, seh_filter;
++  bool seh_catchall, seh_handler_seed;
+ 
+   inner = gimple_seq_first_stmt (gimple_try_cleanup (tp));
++  allowed_types = gimple_eh_filter_types (inner);
++  extract_seh_filter_marker (&allowed_types, &seh_filter, &seh_catchall,
++			     &seh_handler_seed);
+ 
+   if (flag_exceptions)
+     {
+       this_region = gen_eh_region_allowed (state->cur_region,
+-				           gimple_eh_filter_types (inner));
++				           allowed_types);
++      this_region->u.allowed.seh_filter = seh_filter;
++      this_region->u.allowed.seh_catchall = seh_catchall;
+       this_state.cur_region = this_region;
+       this_state.outer_non_cleanup = this_state.cur_region;
+     }
+@@ -1887,8 +2194,23 @@
+   emit_resx (&new_seq, this_region);
+ 
+   this_region->u.allowed.label = create_artificial_label (UNKNOWN_LOCATION);
++  if (seh_filter || seh_catchall)
++    this_region->u.allowed.seh_handler_label
++      = create_seh_handler_label (gimple_location (tp));
+   x = gimple_build_label (this_region->u.allowed.label);
+   gimple_seq_add_stmt (&new_seq, x);
++  if (this_region->u.allowed.seh_handler_label)
++    {
++      x = gimple_build_goto (this_region->u.allowed.seh_handler_label);
++      gimple_set_location (x, gimple_location (tp));
++      gimple_seq_add_stmt (&new_seq, x);
++      x = gimple_build_label (this_region->u.allowed.seh_handler_label);
++      gimple_seq_add_stmt (&new_seq, x);
++    }
++  if (seh_filter || seh_catchall)
++    insert_seh_handler_anchor (&new_seq, gimple_location (tp),
++			       seh_handler_seed,
++			       DECL_UID (this_region->u.allowed.label));
+ 
+   lower_eh_constructs_1 (&this_state, gimple_eh_filter_failure_ptr (inner));
+   gimple_seq_add_seq (&new_seq, gimple_eh_filter_failure (inner));
+@@ -2407,24 +2729,30 @@
+   r = get_eh_region_from_number (gimple_eh_dispatch_region (stmt));
+   switch (r->type)
+     {
+-    case ERT_TRY:
+-      for (c = r->u.eh_try.first_catch; c ; c = c->next_catch)
+-	{
+-	  old_bb = label_to_block (cfun, c->label);
+-	  if (old_bb == e->dest)
+-	    {
+-	      c->label = new_lab;
+-	      any_changed = true;
+-	    }
+-	}
+-      break;
++	    case ERT_TRY:
++	      for (c = r->u.eh_try.first_catch; c ; c = c->next_catch)
++		{
++		  old_bb = label_to_block (cfun, c->label);
++		  if (old_bb == e->dest)
++		    {
++		      if (!(TARGET_X86_NATIVE_C_SEH
++			    && (c->seh_filter || c->seh_catchall)))
++			c->label = new_lab;
++		      any_changed = true;
++		    }
++		}
++	      break;
+ 
+-    case ERT_ALLOWED_EXCEPTIONS:
+-      old_bb = label_to_block (cfun, r->u.allowed.label);
+-      gcc_assert (old_bb == e->dest);
+-      r->u.allowed.label = new_lab;
+-      any_changed = true;
+-      break;
++	    case ERT_ALLOWED_EXCEPTIONS:
++	      old_bb = label_to_block (cfun, r->u.allowed.label);
++	      gcc_assert (old_bb == e->dest);
++	      if (!TARGET_X86_NATIVE_C_SEH)
++		{
++		  r->u.allowed.label = new_lab;
++		  r->u.allowed.seh_handler_label = new_lab;
++		}
++	      any_changed = true;
++	      break;
+ 
+     default:
+       gcc_unreachable ();
+@@ -3486,6 +3814,18 @@
+ 	 up the call chain.  We resolve this by generating a call to the
+ 	 _Unwind_Resume library function.  */
+ 
++      /* For Windows SEH, __C_specific_handler manages unwinding via
++	 scope tables.  The RESX path should never execute — emit a
++	 trap instead of _Unwind_Resume to avoid pulling in the entire
++	 GCC unwinder.  */
++      if (targetm_common.except_unwind_info (&global_options) == UI_SEH)
++	{
++	  fn = builtin_decl_implicit (BUILT_IN_TRAP);
++	  x = gimple_build_call (fn, 0);
++	  gimple_call_set_ctrl_altering (x, true);
++	  gsi_insert_before (&gsi, x, GSI_SAME_STMT);
++	}
++      else
+       /* The ARM EABI redefines _Unwind_Resume as __cxa_end_cleanup
+ 	 with no arguments for C++.  Check for that.  */
+       if (src_r->use_cxa_end_cleanup)
+@@ -3822,25 +4162,45 @@
+ 
+   switch (r->type)
+     {
+-    case ERT_TRY:
+-      {
+-	auto_vec<tree> labels;
+-	tree default_label = NULL;
+-	eh_catch c;
+-	edge_iterator ei;
+-	edge e;
+-	hash_set<tree> seen_values;
++	    case ERT_TRY:
++	      {
++		auto_vec<tree> labels;
++		tree default_label = NULL;
++		eh_catch c;
++		edge_iterator ei;
++		edge e;
++		hash_set<tree> seen_values;
+ 
+ 	/* Collect the labels for a switch.  Zero the post_landing_pad
+ 	   field becase we'll no longer have anything keeping these labels
+ 	   in existence and the optimizer will be free to merge these
+ 	   blocks at will.  */
+-	for (c = r->u.eh_try.first_catch; c ; c = c->next_catch)
+-	  {
+-	    tree tp_node, flt_node, lab = c->label;
+-	    bool have_label = false;
++		for (c = r->u.eh_try.first_catch; c ; c = c->next_catch)
++		  {
++		    tree tp_node, flt_node, lab = c->label;
++		    bool have_label = false;
+ 
+-	    c->label = NULL;
++		    if ((c->seh_filter || c->seh_catchall) && lab)
++		      {
++			if (TARGET_X86_NATIVE_C_SEH)
++			  {
++			    basic_block handler_bb = label_to_block (cfun, lab);
++			    tree jump_lab = handler_bb ? gimple_block_label (handler_bb)
++						       : lab;
++			    c->seh_handler_label = jump_lab ? jump_lab : lab;
++			    FORCED_LABEL (lab) = 1;
++			    if (c->seh_handler_label)
++			      FORCED_LABEL (c->seh_handler_label) = 1;
++			  }
++			else
++			  {
++			    c->seh_handler_label = lab;
++			    FORCED_LABEL (c->seh_handler_label) = 1;
++			  }
++	      }
++	    if (!(TARGET_X86_NATIVE_C_SEH
++		  && (c->seh_filter || c->seh_catchall)))
++	      c->label = NULL;
+ 	    tp_node = c->type_list;
+ 	    flt_node = c->filter_list;
+ 
+@@ -3922,6 +4282,8 @@
+       {
+ 	edge b_e = BRANCH_EDGE (src);
+ 	edge f_e = FALLTHRU_EDGE (src);
++	basic_block handler_bb = label_to_block (cfun, r->u.allowed.label);
++	tree handler_label = NULL_TREE;
+ 
+ 	fn = builtin_decl_implicit (BUILT_IN_EH_FILTER);
+ 	x = gimple_build_call (fn, 1, build_int_cst (integer_type_node,
+@@ -3932,7 +4294,39 @@
+ 	gimple_set_location (x, gimple_location (stmt));
+ 	gsi_insert_before (&gsi, x, GSI_SAME_STMT);
+ 
+-	r->u.allowed.label = NULL;
++	if (b_e->dest == handler_bb)
++	  handler_label = gimple_block_label (b_e->dest);
++	else if (f_e->dest == handler_bb)
++	  handler_label = gimple_block_label (f_e->dest);
++		/* Preserve the original forced handler label for native SEH.
++		   At higher optimization levels CFG cleanup can give the handler
++		   block a different canonical label or merge it with another
++		   catch-all block; the scope table still needs the dedicated
++		   entry label that was placed immediately ahead of the SEH
++		   handler anchor.  On x86 native C SEH we also need to preserve
++		   the pre-dispatch label because RtlUnwind resumes at that entry
++		   point, not at the post-dispatch body label.  */
++		if (TARGET_X86_NATIVE_C_SEH)
++		  r->u.allowed.seh_handler_label
++		    = handler_label ? handler_label : r->u.allowed.label;
++		else if (!r->u.allowed.seh_handler_label)
++		  {
++		    if (handler_label)
++		      r->u.allowed.seh_handler_label = handler_label;
++		    else
++		      r->u.allowed.seh_handler_label = r->u.allowed.label;
++	  }
++	else if (!handler_label)
++	  r->u.allowed.seh_handler_label = r->u.allowed.label;
++	if (r->u.allowed.seh_handler_label)
++	  FORCED_LABEL (r->u.allowed.seh_handler_label) = 1;
++	if (TARGET_X86_NATIVE_C_SEH)
++	  {
++	    if (r->u.allowed.label)
++	      FORCED_LABEL (r->u.allowed.label) = 1;
++	  }
++	else
++	  r->u.allowed.label = NULL;
+ 	x = gimple_build_cond (EQ_EXPR, filter,
+ 			       build_int_cst (TREE_TYPE (filter),
+ 					      r->u.allowed.filter),
+--- a/gcc/tree-nested.cc
++++ b/gcc/tree-nested.cc
+@@ -201,6 +201,7 @@
+   tree debug_var_chain;
+   tree frame_type;
+   tree frame_decl;
++  tree frame_self_field;
+   tree chain_field;
+   tree chain_decl;
+   tree nl_goto_field;
+@@ -1039,19 +1040,69 @@
+     }
+   else
+     {
+-      x = get_chain_decl (info);
+-      info->static_chain_added |= 2;
+-
+-      for (i = info->outer; i->context != target_context; i = i->outer)
++      /* For outlined SEH helpers, bypass the normal static chain.
++	 They all receive a runtime frame pointer in the second parameter;
++	 build a temporary MEM_REF here and retarget it to the finalized
++	 parent FRAME.* base once the parent frame layout is known.  */
++      tree fn_name = DECL_NAME (info->context);
++      bool is_seh_establisher_helper
++	= (fn_name && DECL_ARTIFICIAL (info->context)
++	   && (startswith (IDENTIFIER_POINTER (fn_name), "__fin_")
++	       || startswith (IDENTIFIER_POINTER (fn_name), "__filt_")
++	       || startswith (IDENTIFIER_POINTER (fn_name), "__unwfin_"))
++	   && DECL_ARGUMENTS (info->context)
++	   && DECL_CHAIN (DECL_ARGUMENTS (info->context)));
++
++      if (is_seh_establisher_helper)
++	{
++	  /* Use __frame_ptr (second parameter) instead of static chain.  */
++	  tree frame_ptr_parm = DECL_CHAIN (DECL_ARGUMENTS (info->context));
++	  struct nesting_info *target_info = info->outer;
++	  while (target_info && target_info->context != target_context)
++	    target_info = target_info->outer;
++	  if (target_info)
++	    {
++	      /* Keep the parent frame materialized in memory.  Filters and
++		 unwind helpers mutate parent locals through the runtime
++		 establisher-frame callback path, and later passes can otherwise
++		 scalarize the frame away and drop those writes.  */
++	      TREE_THIS_VOLATILE (target_info->frame_decl) = 1;
++	      TREE_USED (target_info->frame_decl) = 1;
++
++	      /* Build MEM_REF(frame_ptr_parm, 0) with frame_type result.
++		 finalize_nesting_tree_1 will retarget the MEM_REF to the
++		 finalized parent FRAME.* base.  This avoids NOP_EXPR in the
++		 reference chain, which causes ICE in tree-ssa-sccvn.  */
++	      tree frame_type = get_frame_type (target_info);
++	      tree frame_ptr_type = build_pointer_type (frame_type);
++	      x = build2 (MEM_REF, frame_type, frame_ptr_parm,
++			  build_int_cst (frame_ptr_type, 0));
++	      TREE_THIS_NOTRAP (x) = 1;
++	    }
++	  else
++	    {
++	      x = get_chain_decl (info);
++	      info->static_chain_added |= 2;
++	      x = build_simple_mem_ref_notrap (x);
++	    }
++	}
++      else
+ 	{
+-	  tree field = get_chain_field (i);
++	  x = get_chain_decl (info);
++	  info->static_chain_added |= 2;
++
++	  for (i = info->outer; i->context != target_context; i = i->outer)
++	    {
++	      tree field = get_chain_field (i);
++
++	      x = build_simple_mem_ref_notrap (x);
++	      x = build3 (COMPONENT_REF, TREE_TYPE (field), x, field,
++			  NULL_TREE);
++	      x = init_tmp_var (info, x, gsi);
++	    }
+ 
+ 	  x = build_simple_mem_ref_notrap (x);
+-	  x = build3 (COMPONENT_REF, TREE_TYPE (field), x, field, NULL_TREE);
+-	  x = init_tmp_var (info, x, gsi);
+ 	}
+-
+-      x = build_simple_mem_ref_notrap (x);
+     }
+ 
+   x = build3 (COMPONENT_REF, TREE_TYPE (field), x, field, NULL_TREE);
+@@ -1059,6 +1110,68 @@
+   return x;
+ }
+ 
++/* Return true if DECL is an outlined SEH helper whose second parameter is
++   a runtime parent-frame pointer that must be retargeted to FRAME.*.  */
++
++static bool
++is_seh_establisher_helper_p (tree decl)
++{
++  return (decl && DECL_ARTIFICIAL (decl) && DECL_NAME (decl)
++	  && (startswith (IDENTIFIER_POINTER (DECL_NAME (decl)), "__fin_")
++	      || startswith (IDENTIFIER_POINTER (DECL_NAME (decl)), "__filt_")
++	      || startswith (IDENTIFIER_POINTER (DECL_NAME (decl)),
++			     "__unwfin_")));
++}
++
++/* Once ROOT's frame has been finalized, teach any immediate outlined SEH
++   helpers to normalize their runtime __frame_ptr parameter at entry.
++   Runtime callbacks hand helpers an establisher-frame pointer that can be
++   near but not identical to &FRAME; direct helper calls already pass &FRAME.
++   The libgcc resolver uses the hidden FRAME_BASE.SELF anchor to recover the
++   true parent frame base, and writing the result back to the parameter keeps
++   all later frame references in a simple canonical form.  */
++
++static void
++adjust_seh_establisher_frame_accesses (struct nesting_info *root)
++{
++  struct nesting_info *child;
++
++  if (!root->frame_decl || !DECL_SIZE_UNIT (root->frame_decl)
++      || !root->frame_self_field)
++    return;
++
++  for (child = root->inner; child; child = child->next)
++    if (!child->thunk_p && is_seh_establisher_helper_p (child->context))
++      {
++	tree frame_ptr_parm = DECL_CHAIN (DECL_ARGUMENTS (child->context));
++	tree resolve_id = get_identifier ("__gcc_seh_resolve_frame");
++	tree resolve_type = build_function_type_list (ptr_type_node,
++						      ptr_type_node,
++						      size_type_node,
++						      NULL_TREE);
++	tree resolve_decl = build_decl (DECL_SOURCE_LOCATION (child->context),
++					FUNCTION_DECL, resolve_id,
++					resolve_type);
++	tree self_off = byte_position (root->frame_self_field);
++	gbind *bind;
++	gcall *call;
++	gimple_seq stmt_list = NULL;
++
++	TREE_PUBLIC (resolve_decl) = 1;
++	DECL_EXTERNAL (resolve_decl) = 1;
++
++	gcc_checking_assert (TREE_CODE (self_off) == INTEGER_CST);
++	bind = gimple_seq_first_stmt_as_a_bind (gimple_body (child->context));
++	call = gimple_build_call (resolve_decl, 2, frame_ptr_parm,
++				  fold_convert (size_type_node, self_off));
++	gimple_call_set_lhs (call, frame_ptr_parm);
++	gimple_set_location (call, DECL_SOURCE_LOCATION (child->context));
++	gimple_seq_add_stmt (&stmt_list, call);
++	gimple_seq_add_seq (&stmt_list, gimple_bind_body (bind));
++	gimple_bind_set_body (bind, stmt_list);
++      }
++}
++
+ static void note_nonlocal_vla_type (struct nesting_info *info, tree type);
+ 
+ /* Helper for get_nonlocal_debug_decl and get_local_debug_decl.  */
+@@ -2991,13 +3104,50 @@
+       if (!decl)
+ 	break;
+       target_context = decl_function_context (decl);
+-      if (target_context && DECL_STATIC_CHAIN (decl))
++
++      /* Check for SEH funclet call BEFORE the DECL_STATIC_CHAIN gate,
++	 because the optimizer may clear DECL_STATIC_CHAIN when the
++	 funclet uses __frame_ptr instead of static chain.  */
++      if (target_context && DECL_NAME (decl) && DECL_ARTIFICIAL (decl)
++	  && (startswith (IDENTIFIER_POINTER (DECL_NAME (decl)), "__fin_")
++	      || startswith (IDENTIFIER_POINTER (DECL_NAME (decl)),
++			     "__filt_")))
++	{
++	  gcall *call = as_a <gcall *> (stmt);
++	  if (gimple_call_num_args (call) >= 2)
++	    {
++	      if (is_seh_establisher_helper_p (info->context))
++		{
++		  /* Caller is itself a SEH funclet (nested __try inside
++		     __finally).  Its __frame_ptr parameter was already
++		     resolved to the root parent frame by
++		     adjust_seh_establisher_frame_accesses.  Pass that
++		     through so the callee resolves to the correct parent
++		     frame, not the caller's own FRAME struct.  */
++		  tree frame_parm
++		    = DECL_CHAIN (DECL_ARGUMENTS (info->context));
++		  gimple_call_set_arg (call, 1, frame_parm);
++		}
++	      else
++		{
++		  /* Direct parent->helper call.  Pass the materialized
++		     FRAME.* address so large optimized frames don't have
++		     to rely on resolver back-scans from %rbp.  */
++		  (void) get_frame_type (info);
++		  TREE_ADDRESSABLE (info->frame_decl) = 1;
++		  TREE_USED (info->frame_decl) = 1;
++		  tree frame_addr
++		    = build_fold_addr_expr (info->frame_decl);
++		  gimple_call_set_arg (call, 1, frame_addr);
++		  info->static_chain_added |= 1;
++		}
++	    }
++	}
++      else if (target_context && DECL_STATIC_CHAIN (decl))
+ 	{
+ 	  struct nesting_info *i = info;
+ 	  while (i && i->context != target_context)
+ 	    i = i->outer;
+-	  /* If none of the outer contexts is the target context, this means
+-	     that the function is called in a wrong context.  */
+ 	  if (!i)
+ 	    internal_error ("%s from %s called in %s",
+ 			    IDENTIFIER_POINTER (DECL_NAME (decl)),
+@@ -3007,7 +3157,8 @@
+ 	  gimple_call_set_chain (as_a <gcall *> (stmt),
+ 				 get_static_chain (info, target_context,
+ 						   &wi->gsi));
+-	  info->static_chain_added |= (1 << (info->context != target_context));
++	  info->static_chain_added
++	    |= (1 << (info->context != target_context));
+ 	}
+       break;
+ 
+@@ -3453,11 +3604,13 @@
+ 	 address: we will do the same here.  */
+       const tree frame_addr_fndecl
+         = builtin_decl_explicit (BUILT_IN_DWARF_CFA);
++      tree frame_self_ref;
+ 
+       /* Create a field in the FRAME record to hold the frame base address for
+ 	 this stack frame.  Since it will be used only by the debugger, put it
+ 	 at the end of the record in order not to shift all other offsets.  */
+       tree fb_decl = make_node (FIELD_DECL);
++      tree self_decl = make_node (FIELD_DECL);
+ 
+       DECL_NAME (fb_decl) = get_identifier ("FRAME_BASE.PARENT");
+       TREE_TYPE (fb_decl) = ptr_type_node;
+@@ -3466,6 +3619,16 @@
+       TYPE_FIELDS (root->frame_type) = chainon (TYPE_FIELDS (root->frame_type),
+ 						fb_decl);
+ 
++      /* SEH filters/finally helpers use this hidden anchor to recover the
++	 actual FRAME.* base from the runtime callback's establisher frame.  */
++      DECL_NAME (self_decl) = get_identifier ("FRAME_BASE.SELF");
++      TREE_TYPE (self_decl) = ptr_type_node;
++      TREE_ADDRESSABLE (self_decl) = 1;
++      DECL_CONTEXT (self_decl) = root->frame_type;
++      TYPE_FIELDS (root->frame_type) = chainon (TYPE_FIELDS (root->frame_type),
++						self_decl);
++      root->frame_self_field = self_decl;
++
+       /* In some cases the frame type will trigger the -Wpadded warning.
+ 	 This is not helpful; suppress it. */
+       int save_warn_padded = warn_padded;
+@@ -3474,11 +3637,15 @@
+       warn_padded = save_warn_padded;
+       layout_decl (root->frame_decl, 0);
+ 
++      adjust_seh_establisher_frame_accesses (root);
++
+       /* Initialize the frame base address field.  If the builtin we need is
+ 	 not available, set it to NULL so that debugging information does not
+ 	 reference junk.  */
+       tree fb_ref = build3 (COMPONENT_REF, TREE_TYPE (fb_decl),
+ 			    root->frame_decl, fb_decl, NULL_TREE);
++      frame_self_ref = build3 (COMPONENT_REF, TREE_TYPE (self_decl),
++			       root->frame_decl, self_decl, NULL_TREE);
+       tree fb_tmp;
+ 
+       if (frame_addr_fndecl != NULL_TREE)
+@@ -3493,6 +3660,9 @@
+ 	fb_tmp = build_int_cst (TREE_TYPE (fb_ref), 0);
+       gimple_seq_add_stmt (&stmt_list,
+ 			   gimple_build_assign (fb_ref, fb_tmp));
++      gimple_seq_add_stmt (&stmt_list,
++			   gimple_build_assign (frame_self_ref,
++						build_addr (root->frame_decl)));
+ 
+       declare_vars (root->frame_decl,
+ 		    gimple_seq_first_stmt (gimple_body (context)), true);
+--- a/libgcc/config/i386/libgcc-cygming.ver
++++ b/libgcc/config/i386/libgcc-cygming.ver
+@@ -18,5 +18,6 @@
+ 
+ GCC_4.8 {
+   _GCC_specific_handler
++  __gcc_specific_handler_x86
+   __gcc_personality_seh0
+ }
+--- a/libgcc/config/i386/t-sjlj-eh
++++ b/libgcc/config/i386/t-sjlj-eh
+@@ -1,3 +1,9 @@
+ 
+ # We are using SjLj EH.
+ EH_MODEL = sjlj
++
++# Native C __try/__except/__finally on 32-bit MinGW still lowers through
++# the generic SjLj runtime today, but the front end outlines helper
++# funclets that depend on the SEH state accessors shared with the Win64
++# implementation.
++LIB2ADDEH += $(srcdir)/seh-state.c $(srcdir)/seh-default-filter.c
+--- a/libgcc/config/mingw/t-seh-eh
++++ b/libgcc/config/mingw/t-seh-eh
+@@ -2,5 +2,10 @@
+ # We are using SEH EH.
+ EH_MODEL = seh
+ 
++# The GCC-specific SEH state helpers are tiny and do not depend on the
++# platform unwinder, so keep them in plain libgcc.a for freestanding users.
++LIB2ADD += $(srcdir)/seh-state.c $(srcdir)/seh-default-filter.c
++
+ # Use SEH exception handling.
+-LIB2ADDEH = $(srcdir)/unwind-seh.c $(srcdir)/unwind-sjlj.c $(srcdir)/unwind-c.c
++LIB2ADDEH = $(srcdir)/unwind-seh.c $(srcdir)/unwind-sjlj.c $(srcdir)/unwind-c.c \
++  $(srcdir)/seh-x86.c
+--- a/libgcc/unwind-seh.c
++++ b/libgcc/unwind-seh.c
+@@ -189,6 +189,11 @@
+    unwind state as per GCC's <unwind.h>, at which point we defer to
+    the regular language-specfic exception handler, which is passed in.  */
+ 
++/* SEH state setters — defined in seh-state.c (separate compilation unit
++   to avoid pulling in the full unwinder when only accessors are needed).  */
++extern void __gcc_seh_set_exception_code (DWORD);
++extern void __gcc_seh_set_abnormal_termination (unsigned char);
++
+ EXCEPTION_DISPOSITION
+ _GCC_specific_handler (PEXCEPTION_RECORD ms_exc, void *this_frame,
+ 		       PCONTEXT ms_orig_context, PDISPATCHER_CONTEXT ms_disp,
+@@ -197,6 +202,11 @@
+   DWORD ms_flags = ms_exc->ExceptionFlags;
+   DWORD ms_code = ms_exc->ExceptionCode;
+ 
++  /* Save SEH state for GetExceptionCode() and AbnormalTermination().
++     Abnormal termination = we're in the unwind/cleanup phase.  */
++  __gcc_seh_set_exception_code (ms_code);
++  __gcc_seh_set_abnormal_termination ((ms_flags & EXCEPTION_UNWIND) ? 1 : 0);
++
+   struct _Unwind_Exception *gcc_exc
+     = (struct _Unwind_Exception *) ms_exc->ExceptionInformation[0];
+   struct _Unwind_Context gcc_context;
+--- a/libgcc/seh-state.c
++++ b/libgcc/seh-state.c
+@@ -0,0 +1,157 @@
++/* SEH state variables for GetExceptionCode() and AbnormalTermination().
++   Copyright (C) 2025 Free Software Foundation, Inc.
++
++   This file is part of GCC.
++
++   GCC is free software; you can redistribute it and/or modify it
++   under the terms of the GNU General Public License as published by
++   the Free Software Foundation; either version 3, or (at your option)
++   any later version.
++
++   GCC is distributed in the hope that it will be useful, but WITHOUT
++   ANY WARRANTY; without even the implied warranty of MERCHANTABILITY
++   or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public
++   License for more details.
++
++   Under Section 7 of GPL version 3, you are granted additional
++   permissions described in the GCC Runtime Library Exception, version
++   3.1, as published by the Free Software Foundation.
++
++   You should have received a copy of the GNU General Public License and
++   a copy of the GCC Runtime Library Exception along with this program;
++   see the files COPYING3 and COPYING.RUNTIME respectively.  If not, see
++   <http://www.gnu.org/licenses/>.  */
++
++/* Thread-local SEH state, accessible from __except/__finally handlers.
++   This is a separate compilation unit from unwind-seh.c so that
++   referencing these accessors does not pull in _GCC_specific_handler
++   and the entire GCC unwinder.  */
++
++#ifdef __MINGW32__
++#include <windows.h>
++
++/* Use __declspec(thread) for native PE TLS (avoids emulated TLS
++   which pulls in emutls.o and pthreads).  */
++static __declspec(thread) DWORD __seh_exception_code;
++static __declspec(thread) unsigned char __seh_abnormal_termination;
++static __declspec(thread) EXCEPTION_POINTERS *__seh_exception_info;
++
++DWORD
++__gcc_seh_get_exception_code (void)
++{
++  return __seh_exception_code;
++}
++
++unsigned char
++__gcc_seh_get_abnormal_termination (void)
++{
++  return __seh_abnormal_termination;
++}
++
++void *
++__gcc_seh_get_exception_info (void)
++{
++  return __seh_exception_info;
++}
++
++void
++__gcc_seh_set_exception_code (DWORD code)
++{
++  __seh_exception_code = code;
++}
++
++void
++__gcc_seh_set_exception_info (void *info)
++{
++  __seh_exception_info = (EXCEPTION_POINTERS *) info;
++}
++
++void
++__gcc_seh_set_abnormal_termination (unsigned char abn)
++{
++  __seh_abnormal_termination = abn;
++}
++
++void
++__gcc_seh_enter_filter (EXCEPTION_POINTERS *ep)
++{
++  __seh_exception_info = ep;
++  __seh_exception_code = ep && ep->ExceptionRecord
++			 ? ep->ExceptionRecord->ExceptionCode : 0;
++  __seh_abnormal_termination = 1;
++}
++
++void
++__gcc_seh_enter_handler (void)
++{
++  EXCEPTION_POINTERS *ep = NULL;
++  EXCEPTION_RECORD *rec = NULL;
++
++#if defined (__x86_64__)
++  __asm__ __volatile__ ("mov %%rcx, %0" : "=r" (ep));
++  __asm__ __volatile__ ("mov %%r8, %0" : "=r" (rec));
++#elif defined (__aarch64__)
++  __asm__ __volatile__ ("mov %0, x0" : "=r" (ep));
++  __asm__ __volatile__ ("mov %0, x2" : "=r" (rec));
++#endif
++
++  __seh_exception_info = ep;
++  __seh_exception_code = rec ? rec->ExceptionCode : 0;
++  __seh_abnormal_termination = 1;
++}
++
++void *
++__gcc_seh_resolve_frame (void *frame, SIZE_T self_offset)
++{
++  const SIZE_T scan_limit = 32 * 1024;
++  unsigned char *raw = (unsigned char *) frame;
++  unsigned char *self_slot;
++  SIZE_T back;
++
++  if (!raw)
++    return NULL;
++
++  /* Direct helper calls pass the exact FRAME.* base.  Recognize that case
++     first via the hidden self-pointer slot so stale data below RAW cannot
++     win the backward scan after earlier SEH activity in the same thread.  */
++  self_slot = raw + self_offset;
++  if (*(void **) self_slot == frame)
++    return frame;
++
++  /* Runtime callbacks hand us an establisher-frame pointer that sits above
++     the parent FRAME.* object, but not always close to it once higher
++     optimization levels grow the parent stack frame.  Scan backwards for the
++     hidden self-pointer that tree-nested.cc appends to the FRAME.* record.
++     Direct helper calls already pass the exact frame base, in which case we
++     simply fall back to FRAME.  */
++  for (back = 0; back <= scan_limit; back += sizeof (void *))
++    {
++      unsigned char *slot_addr = raw - back;
++      unsigned char *candidate = slot_addr - self_offset;
++
++      if (*(void **) slot_addr == (void *) candidate)
++	return candidate;
++    }
++
++  return frame;
++}
++
++unsigned long __cdecl
++_exception_code (void)
++{
++  return __seh_exception_code;
++}
++
++void * __cdecl
++_exception_info (void)
++{
++  return __seh_exception_info;
++}
++
++int __cdecl
++_abnormal_termination (void)
++{
++  return __seh_abnormal_termination;
++}
++
++#endif
+--- a/libgcc/seh-default-filter.c
++++ b/libgcc/seh-default-filter.c
+@@ -0,0 +1,37 @@
++/* Default filter for __except(EXCEPTION_EXECUTE_HANDLER).
++   Copyright (C) 2025 Free Software Foundation, Inc.
++
++   This file is part of GCC.
++
++   GCC is free software; you can redistribute it and/or modify it
++   under the terms of the GNU General Public License as published by
++   the Free Software Foundation; either version 3, or (at your option)
++   any later version.
++
++   GCC is distributed in the hope that it will be useful, but WITHOUT
++   ANY WARRANTY; without even the implied warranty of MERCHANTABILITY
++   or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public
++   License for more details.
++
++   Under Section 7 of GPL version 3, you are granted additional
++   permissions described in the GCC Runtime Library Exception, version
++   3.1, as published by the Free Software Foundation.
++
++   You should have received a copy of the GNU General Public License and
++   a copy of the GCC Runtime Library Exception along with this program;
++   see the files COPYING3 and COPYING.RUNTIME respectively.  If not, see
++   <http://www.gnu.org/licenses/>.  */
++
++#ifdef __MINGW32__
++#include <windows.h>
++
++extern void __gcc_seh_enter_filter (EXCEPTION_POINTERS *);
++
++LONG
++__gcc_seh_default_filter (EXCEPTION_POINTERS *ep, void *frame_ptr)
++{
++  (void) frame_ptr;
++  __gcc_seh_enter_filter (ep);
++  return 1;  /* EXCEPTION_EXECUTE_HANDLER */
++}
++#endif
+--- a/libgcc/seh-x86.c
++++ b/libgcc/seh-x86.c
+@@ -0,0 +1,277 @@
++/* Native x86 Windows SEH dispatcher for GCC C __try/__except/__finally.
++   Copyright (C) 2026 Free Software Foundation, Inc.
++
++   This file is part of GCC.
++
++   GCC is free software; you can redistribute it and/or modify it
++   under the terms of the GNU General Public License as published by
++   the Free Software Foundation; either version 3, or (at your option)
++   any later version.
++
++   GCC is distributed in the hope that it will be useful, but WITHOUT
++   ANY WARRANTY; without even the implied warranty of MERCHANTABILITY
++   or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public
++   License for more details.
++
++   Under Section 7 of GPL version 3, you are granted additional
++   permissions described in the GCC Runtime Library Exception, version
++   3.1, as published by the Free Software Foundation.
++
++   You should have received a copy of the GNU General Public License and
++   a copy of the GCC Runtime Library Exception along with this program;
++   see the files COPYING3 and COPYING.RUNTIME respectively.  If not, see
++   <http://www.gnu.org/licenses/>.  */
++
++#ifdef __MINGW32__
++
++#if defined (__i386__)
++
++#include <windows.h>
++#include <excpt.h>
++extern void __gcc_seh_set_exception_code (DWORD);
++extern void __gcc_seh_set_exception_info (void *);
++extern void __gcc_seh_set_abnormal_termination (unsigned char);
++extern void __gcc_seh_enter_filter (EXCEPTION_POINTERS *);
++
++typedef int (__cdecl *gcc_x86_seh_filter_fn) (EXCEPTION_POINTERS *, void *);
++typedef void (__cdecl *gcc_x86_seh_finally_fn) (int, void *);
++
++struct gcc_x86_seh_scope_record
++{
++  DWORD begin_rva;
++  DWORD end_rva;
++  DWORD handler_rva;
++  DWORD target_rva;
++};
++
++struct gcc_x86_seh_scope_table
++{
++  DWORD count;
++  struct gcc_x86_seh_scope_record records[1];
++};
++
++struct gcc_x86_seh_registration
++{
++  EXCEPTION_REGISTRATION reg;
++  const struct gcc_x86_seh_scope_table *scope;
++  void *frame;
++};
++
++static int
++gcc_x86_seh_stack_slot_valid (ULONG_PTR slot)
++{
++  NT_TIB *tib = (NT_TIB *) NtCurrentTeb ();
++
++  return slot >= (ULONG_PTR) tib->StackLimit
++	 && slot + sizeof (ULONG_PTR) * 2 <= (ULONG_PTR) tib->StackBase;
++}
++
++static ULONG_PTR
++gcc_x86_seh_get_control_pc (struct _CONTEXT *ms_context,
++			      struct gcc_x86_seh_registration *reg)
++{
++  ULONG_PTR control_pc = (ULONG_PTR) ms_context->Eip;
++  ULONG_PTR target_frame;
++  ULONG_PTR frame;
++  unsigned depth;
++
++  if (!reg->frame)
++    return control_pc;
++
++  target_frame = (ULONG_PTR) reg->frame;
++  frame = (ULONG_PTR) ms_context->Ebp;
++
++  if (frame == 0 || frame == target_frame)
++    return control_pc;
++
++  for (depth = 0; depth < 128; ++depth)
++    {
++      ULONG_PTR next_frame;
++      ULONG_PTR return_address;
++      ULONG_PTR *slots;
++
++      if (!gcc_x86_seh_stack_slot_valid (frame))
++	break;
++
++      slots = (ULONG_PTR *) frame;
++      next_frame = slots[0];
++      return_address = slots[1];
++
++      if (next_frame == target_frame)
++	return return_address;
++
++      if (next_frame <= frame)
++	break;
++
++      frame = next_frame;
++    }
++
++  return control_pc;
++}
++
++static void *
++gcc_x86_seh_rva_to_ptr (void *image_base, DWORD rva)
++{
++  return rva ? (void *) ((char *) image_base + rva) : NULL;
++}
++
++static int
++gcc_x86_seh_scope_matches (void *image_base,
++			   const struct gcc_x86_seh_scope_record *rec,
++			   ULONG_PTR control_pc)
++{
++  ULONG_PTR begin = (ULONG_PTR) gcc_x86_seh_rva_to_ptr (image_base,
++							rec->begin_rva);
++  ULONG_PTR end = (ULONG_PTR) gcc_x86_seh_rva_to_ptr (image_base,
++						      rec->end_rva);
++
++  return control_pc >= begin && control_pc < end;
++}
++
++static int
++gcc_x86_seh_table_matches (void *image_base,
++			      const struct gcc_x86_seh_scope_table *table,
++			      ULONG_PTR control_pc)
++{
++  DWORD i;
++
++  for (i = 0; i < table->count; ++i)
++    if (gcc_x86_seh_scope_matches (image_base, &table->records[i], control_pc))
++      return 1;
++
++  return 0;
++}
++
++static void
++gcc_x86_seh_run_cleanups (void *image_base,
++			    const struct gcc_x86_seh_scope_table *table,
++			    ULONG_PTR control_pc,
++			    struct gcc_x86_seh_registration *reg,
++			    int abnormal_termination)
++{
++  DWORD i;
++
++  for (i = 0; i < table->count; ++i)
++    {
++      const struct gcc_x86_seh_scope_record *rec = &table->records[i];
++      void *handler;
++
++      if (!gcc_x86_seh_scope_matches (image_base, rec, control_pc))
++	continue;
++      if (rec->target_rva != 0 || rec->handler_rva <= 1)
++	continue;
++
++      handler = gcc_x86_seh_rva_to_ptr (image_base, rec->handler_rva);
++      __gcc_seh_set_abnormal_termination (abnormal_termination);
++      ((gcc_x86_seh_finally_fn) handler) (abnormal_termination, reg->frame);
++    }
++}
++
++EXCEPTION_DISPOSITION __cdecl
++__gcc_specific_handler_x86 (struct _EXCEPTION_RECORD *ms_exc,
++			    void *establisher_frame,
++			    struct _CONTEXT *ms_context,
++			    void *dispatcher_context)
++{
++  struct gcc_x86_seh_registration *reg
++    = (struct gcc_x86_seh_registration *) establisher_frame;
++  const struct gcc_x86_seh_scope_table *table;
++  EXCEPTION_POINTERS ep;
++  void *image_base = NULL;
++  ULONG_PTR control_pc;
++  DWORD flags;
++  DWORD i;
++  if (!reg || !reg->scope || !ms_context || !ms_exc)
++    return ExceptionContinueSearch;
++
++  (void) dispatcher_context;
++
++  table = reg->scope;
++  flags = ms_exc->ExceptionFlags;
++  RtlPcToFileHeader ((PVOID) table, &image_base);
++  if (!image_base)
++    return ExceptionContinueSearch;
++
++  control_pc = (ULONG_PTR) ms_exc->ExceptionAddress;
++  if (!gcc_x86_seh_table_matches (image_base, table, control_pc))
++    control_pc = gcc_x86_seh_get_control_pc (ms_context, reg);
++
++  ep.ExceptionRecord = ms_exc;
++  ep.ContextRecord = ms_context;
++
++  __gcc_seh_set_exception_code (ms_exc->ExceptionCode);
++  __gcc_seh_set_exception_info (&ep);
++  __gcc_seh_set_abnormal_termination
++    ((flags & (EXCEPTION_UNWINDING | EXCEPTION_EXIT_UNWIND
++	       | EXCEPTION_TARGET_UNWIND)) ? 1 : 0);
++
++  if ((flags & (EXCEPTION_UNWINDING | EXCEPTION_EXIT_UNWIND
++		| EXCEPTION_TARGET_UNWIND)) == 0)
++    {
++      for (i = 0; i < table->count; ++i)
++	{
++	  const struct gcc_x86_seh_scope_record *rec = &table->records[i];
++	  void *handler;
++	  void *target;
++	  LONG filter_result;
++
++	  if (!gcc_x86_seh_scope_matches (image_base, rec, control_pc))
++	    continue;
++
++	  target = gcc_x86_seh_rva_to_ptr (image_base, rec->target_rva);
++	  if (!target)
++	    continue;
++
++	  if (rec->handler_rva == 0)
++	    continue;
++	  if (rec->handler_rva == 1)
++	    filter_result = EXCEPTION_EXECUTE_HANDLER;
++	  else
++	    {
++	      handler = gcc_x86_seh_rva_to_ptr (image_base, rec->handler_rva);
++	      __gcc_seh_enter_filter (&ep);
++	      filter_result
++		= ((gcc_x86_seh_filter_fn) handler) (&ep, reg->frame);
++	    }
++
++	  if (filter_result == EXCEPTION_CONTINUE_SEARCH)
++	    continue;
++	  if (filter_result == EXCEPTION_CONTINUE_EXECUTION)
++	    return ExceptionContinueExecution;
++
++	  __gcc_seh_set_exception_code (ms_exc->ExceptionCode);
++	  __gcc_seh_set_exception_info (&ep);
++	  __gcc_seh_set_abnormal_termination (1);
++
++	  if (reg->frame
++	      && (ULONG_PTR) reg->frame == (ULONG_PTR) ms_context->Ebp)
++	    {
++	      gcc_x86_seh_run_cleanups (image_base, table, control_pc, reg, 1);
++
++	      ms_context->Eax = EXCEPTION_CONTINUE_EXECUTION;
++	      ms_context->Eip = (DWORD) (ULONG_PTR) target;
++	      return ExceptionContinueExecution;
++	    }
++
++	  gcc_x86_seh_run_cleanups (image_base, table, control_pc, reg, 1);
++
++	  RtlUnwind (establisher_frame, NULL, ms_exc, 0);
++	  if (reg->frame)
++	    ms_context->Ebp = (DWORD) (ULONG_PTR) reg->frame;
++	  if ((ULONG_PTR) establisher_frame != 0)
++	    ms_context->Esp = (DWORD) (ULONG_PTR) establisher_frame;
++	  ms_context->Eax = EXCEPTION_CONTINUE_EXECUTION;
++	  ms_context->Eip = (DWORD) (ULONG_PTR) target;
++	  return ExceptionContinueExecution;
++	}
++
++      return ExceptionContinueSearch;
++    }
++
++  gcc_x86_seh_run_cleanups (image_base, table, control_pc, reg, 1);
++
++  return ExceptionContinueSearch;
++}
++
++#endif
++#endif
