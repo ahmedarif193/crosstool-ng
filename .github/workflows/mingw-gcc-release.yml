@@ -1,0 +1,247 @@
+name: MinGW-GCC release
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Release tag in ahmedarif193/mingw-gcc16.2
+        required: true
+        default: v16.2
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mingw-gcc-${{ inputs.release_tag }}
+  cancel-in-progress: false
+
+jobs:
+  crosstool:
+    name: Build crosstool-NG
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq bison flex gperf help2man libtool-bin meson ninja-build texinfo file
+
+      - name: Build crosstool-NG
+        run: |
+          ./bootstrap
+          ./configure --prefix="$PWD/.local"
+          make -j"$(nproc)"
+          make install
+          tar -cf crosstool-ng.tar .local
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: crosstool-ng
+          path: crosstool-ng.tar
+          retention-days: 3
+
+  linux-toolchains:
+    name: Linux host - ${{ matrix.target }}
+    needs: crosstool
+    runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: i686-w64-mingw32
+            archive: i686-w64-mingw32.tar.gz
+          - target: x86_64-w64-mingw32
+            archive: x86_64-w64-mingw32.tar.gz
+          - target: aarch64-w64-mingw32
+            archive: aarch64-w64-mingw32.tar.xz
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: crosstool-ng
+
+      - name: Install crosstool-NG and dependencies
+        run: |
+          tar -xf crosstool-ng.tar
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq bison flex gperf help2man libtool-bin meson ninja-build texinfo file
+          echo "$GITHUB_WORKSPACE/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Build GCC 16.2 toolchain
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          ct-ng "$TARGET"
+          sed -i -e '/CT_LOG_PROGRESS_BAR/s/y$/n/' \
+                 -e '/CT_PREFIX_DIR/s/HOME/CT_TOP_DIR/' \
+                 -e '/CT_GLIBC_ENABLE_DEBUG/s/y$/n/' .config
+          ct-ng olddefconfig
+          grep -F 'CT_GCC_VERSION="16.2.0"' .config
+          test "$(ct-ng show-tuple)" = "$TARGET"
+          ct-ng build
+          test -x "x-tools/$TARGET/bin/$TARGET-gcc"
+          file "x-tools/$TARGET/bin/$TARGET-gcc" | grep -F 'ELF 64-bit'
+
+      - name: Package Linux-hosted toolchain
+        env:
+          TARGET: ${{ matrix.target }}
+          ARCHIVE: ${{ matrix.archive }}
+        run: |
+          case "$ARCHIVE" in
+            *.tar.gz) tar -C x-tools -czf "$ARCHIVE" "$TARGET" ;;
+            *.tar.xz) tar -C x-tools -cJf "$ARCHIVE" "$TARGET" ;;
+            *) echo "Unsupported archive: $ARCHIVE" >&2; exit 1 ;;
+          esac
+          test "$(tar -tf "$ARCHIVE" | head -n 1)" = "$TARGET/"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-${{ matrix.target }}
+          path: ${{ matrix.archive }}
+          retention-days: 3
+
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-${{ matrix.target }}-log
+          path: |
+            .config
+            build.log
+          if-no-files-found: ignore
+          retention-days: 3
+
+  windows-toolchains:
+    name: Windows host - ${{ matrix.target }}
+    needs: [crosstool, linux-toolchains]
+    runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - i686-w64-mingw32
+          - x86_64-w64-mingw32
+          - aarch64-w64-mingw32
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: crosstool-ng
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux-${{ matrix.target }}
+          path: host-toolchain
+
+      - name: Install crosstool-NG, host toolchain, and dependencies
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          tar -xf crosstool-ng.tar
+          tar -xf "$(find host-toolchain -maxdepth 1 -type f -name '*.tar.*' -print -quit)" -C host-toolchain
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq bison flex gperf help2man libtool-bin meson ninja-build texinfo zip unzip file
+          echo "$GITHUB_WORKSPACE/.local/bin" >> "$GITHUB_PATH"
+          echo "$GITHUB_WORKSPACE/host-toolchain/$TARGET/bin" >> "$GITHUB_PATH"
+
+      - name: Build GCC 16.2 Canadian-cross toolchain
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          ct-ng "$TARGET"
+          sed -i -E \
+            -e '/^(# )?CT_(NATIVE|CROSS|CROSS_NATIVE|CANADIAN)(=| is not set)/d' \
+            -e '/^CT_HOST(_PREFIX|_SUFFIX)?=/d' \
+            -e '/^CT_PREFIX_DIR(_RO)?=/d' \
+            -e '/CT_LOG_PROGRESS_BAR/s/y$/n/' \
+            -e '/CT_GLIBC_ENABLE_DEBUG/s/y$/n/' .config
+          {
+            echo '# CT_NATIVE is not set'
+            echo '# CT_CROSS is not set'
+            echo '# CT_CROSS_NATIVE is not set'
+            echo 'CT_CANADIAN=y'
+            printf 'CT_HOST="%s"\n' "$TARGET"
+            printf 'CT_HOST_PREFIX="%s/host-toolchain/%s/bin/%s-"\n' "$GITHUB_WORKSPACE" "$TARGET" "$TARGET"
+            echo 'CT_HOST_SUFFIX=""'
+            echo 'CT_PREFIX_DIR="${CT_TOP_DIR}/x-tools/${CT_TARGET}-winhost"'
+            echo 'CT_PREFIX_DIR_RO=y'
+          } >> .config
+          ct-ng olddefconfig
+          grep -F 'CT_GCC_VERSION="16.2.0"' .config
+          grep -F 'CT_CANADIAN=y' .config
+          grep -F "CT_HOST=\"$TARGET\"" .config
+          ct-ng build
+          test -f "x-tools/$TARGET-winhost/bin/$TARGET-gcc.exe"
+          file "x-tools/$TARGET-winhost/bin/$TARGET-gcc.exe" | grep -F 'PE'
+
+      - name: Package Windows-hosted toolchain
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          (cd x-tools && zip -qr "../$TARGET-winhost.zip" "$TARGET-winhost")
+          unzip -Z1 "$TARGET-winhost.zip" | grep -Fx "$TARGET-winhost/bin/$TARGET-gcc.exe"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-${{ matrix.target }}
+          path: ${{ matrix.target }}-winhost.zip
+          retention-days: 3
+
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-${{ matrix.target }}-log
+          path: |
+            .config
+            build.log
+          if-no-files-found: ignore
+          retention-days: 3
+
+  publish:
+    name: Publish GCC 16.2 release
+    needs: [linux-toolchains, windows-toolchains]
+    runs-on: ubuntu-22.04
+    env:
+      GH_TOKEN: ${{ secrets.MINGW_RELEASE_TOKEN }}
+      RELEASE_REPO: ahmedarif193/mingw-gcc16.2
+      RELEASE_TAG: ${{ inputs.release_tag }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: linux-*-w64-mingw32
+          path: dist
+          merge-multiple: true
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: windows-*-w64-mingw32
+          path: dist
+          merge-multiple: true
+
+      - name: Verify release set
+        run: |
+          expected=(
+            i686-w64-mingw32.tar.gz
+            x86_64-w64-mingw32.tar.gz
+            aarch64-w64-mingw32.tar.xz
+            i686-w64-mingw32-winhost.zip
+            x86_64-w64-mingw32-winhost.zip
+            aarch64-w64-mingw32-winhost.zip
+          )
+          for asset in "${expected[@]}"; do
+            test -s "dist/$asset"
+          done
+          (cd dist && sha256sum "${expected[@]}" > SHA256SUMS.txt)
+          cat dist/SHA256SUMS.txt
+
+      - name: Publish release assets
+        run: |
+          if ! gh release view "$RELEASE_TAG" --repo "$RELEASE_REPO" >/dev/null 2>&1; then
+            gh release create "$RELEASE_TAG" \
+              --repo "$RELEASE_REPO" \
+              --target main \
+              --title "MinGW-GCC 16.2 crosstool-NG toolchains" \
+              --notes "GCC 16.2 MinGW-w64 toolchains for i686, x86_64, and AArch64 targets. Each target is provided for Linux hosts and as a matching Windows-hosted Canadian-cross build."
+          fi
+          gh release upload "$RELEASE_TAG" dist/* --repo "$RELEASE_REPO" --clobber
