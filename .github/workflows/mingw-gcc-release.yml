@@ -113,7 +113,7 @@ jobs:
           retention-days: 3
 
   windows-toolchains:
-    name: Windows host - ${{ matrix.target }}
+    name: Windows x64 host - ${{ matrix.target }}
     needs: [crosstool, linux-toolchains]
     runs-on: ubuntu-22.04
     strategy:
@@ -130,7 +130,7 @@ jobs:
 
       - uses: actions/download-artifact@v4
         with:
-          name: linux-${{ matrix.target }}
+          name: linux-x86_64-w64-mingw32
           path: host-toolchain
 
       - name: Install crosstool-NG, host toolchain, and dependencies
@@ -142,7 +142,7 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq bison flex gperf help2man libtool-bin meson ninja-build texinfo zip unzip file
           echo "$GITHUB_WORKSPACE/.local/bin" >> "$GITHUB_PATH"
-          echo "$GITHUB_WORKSPACE/host-toolchain/$TARGET/bin" >> "$GITHUB_PATH"
+          echo "$GITHUB_WORKSPACE/host-toolchain/x86_64-w64-mingw32/bin" >> "$GITHUB_PATH"
 
       - name: Build GCC 16.2 Canadian-cross toolchain
         env:
@@ -160,8 +160,8 @@ jobs:
             echo '# CT_CROSS is not set'
             echo '# CT_CROSS_NATIVE is not set'
             echo 'CT_CANADIAN=y'
-            printf 'CT_HOST="%s"\n' "$TARGET"
-            printf 'CT_HOST_PREFIX="%s/host-toolchain/%s/bin/%s-"\n' "$GITHUB_WORKSPACE" "$TARGET" "$TARGET"
+            echo 'CT_HOST="x86_64-w64-mingw32"'
+            printf 'CT_HOST_PREFIX="%s/host-toolchain/x86_64-w64-mingw32/bin/x86_64-w64-mingw32-"\n' "$GITHUB_WORKSPACE"
             echo 'CT_HOST_SUFFIX=""'
             echo 'CT_PREFIX_DIR="${CT_TOP_DIR}/x-tools/${CT_TARGET}-winhost"'
             echo 'CT_PREFIX_DIR_RO=y'
@@ -169,10 +169,10 @@ jobs:
           ct-ng olddefconfig
           grep -F 'CT_GCC_VERSION="16.2.0"' .config
           grep -F 'CT_CANADIAN=y' .config
-          grep -F "CT_HOST=\"$TARGET\"" .config
+          grep -F 'CT_HOST="x86_64-w64-mingw32"' .config
           ct-ng build
           test -f "x-tools/$TARGET-winhost/bin/$TARGET-gcc.exe"
-          file "x-tools/$TARGET-winhost/bin/$TARGET-gcc.exe" | grep -F 'PE'
+          file "x-tools/$TARGET-winhost/bin/$TARGET-gcc.exe" | grep -F 'PE32+ executable' | grep -F 'x86-64'
 
       - name: Package Windows-hosted toolchain
         env:
@@ -242,6 +242,6 @@ jobs:
               --repo "$RELEASE_REPO" \
               --target main \
               --title "MinGW-GCC 16.2 crosstool-NG toolchains" \
-              --notes "GCC 16.2 MinGW-w64 toolchains for i686, x86_64, and AArch64 targets. Each target is provided for Linux hosts and as a matching Windows-hosted Canadian-cross build."
+              --notes "GCC 16.2 MinGW-w64 toolchains for i686, x86_64, and AArch64 targets. Each target is provided for Linux hosts and as a Windows x86_64-hosted Canadian-cross build."
           fi
           gh release upload "$RELEASE_TAG" dist/* --repo "$RELEASE_REPO" --clobber
